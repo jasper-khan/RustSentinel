@@ -1,6 +1,6 @@
 [Unit]
-Description=rustban brute-force ban daemon (nftables)
-Documentation=file:/usr/local/share/doc/rustban/README.md
+Description=rustsentinel brute-force ban daemon (nftables)
+Documentation=file:/usr/local/share/doc/rustsentinel/README.md
 After=local-fs.target
 Wants=network-pre.target
 Before=network-pre.target
@@ -8,20 +8,20 @@ Conflicts=shutdown.target
 
 [Service]
 Type=simple
-User=rustban
-Group=rustban
+User=rustsentinel
+Group=rustsentinel
 # Read the journal as the service user; without it journalctl sees only the user's own entries.
 SupplementaryGroups=systemd-journal
 
-ExecStart=/usr/local/sbin/rustban run -c /etc/rustban/config.toml
-ExecReload=/usr/local/sbin/rustban reload
+ExecStart=/usr/local/sbin/rustsentinel run -c /etc/rustsentinel/config.toml
+ExecReload=/usr/local/sbin/rustsentinel reload
 Restart=on-failure
 RestartSec=2s
 
 # The daemon writes only its state file and its control socket.
-RuntimeDirectory=rustban
+RuntimeDirectory=rustsentinel
 RuntimeDirectoryMode=0750
-StateDirectory=rustban
+StateDirectory=rustsentinel
 StateDirectoryMode=0700
 UMask=0077
 

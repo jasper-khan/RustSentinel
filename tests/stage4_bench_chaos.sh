@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Stage 4: the same release build under load. A 200,000-line HTTP backlog must not delay
+# Stage 4: the same release build under load. A 400,000-line HTTP backlog must not delay
 # SSH bans, the daemon must stay small and idle, 100 ban rounds and a 500-address storm must
 # meet their latency budgets, and crash/partial-write faults must converge in both directions.
 #
 # usage: sudo tests/stage4_bench_chaos.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${RUSTBAN_BIN:-$ROOT/target/release/rustban}"
+BIN="${RUSTSENTINEL_BIN:-$ROOT/target/release/rustsentinel}"
 H="$ROOT/tests/netns_harness.sh"
 eval "$($H env)"
 eval "$($H lib)"
@@ -149,7 +149,7 @@ IDLE_CPU_PCT=$(awk -v t="$IDLE_TICKS" -v hz="$HZ" 'BEGIN { printf "%.3f", (t / h
 check "idle VmRSS ${IDLE_RSS} KiB is under 6 MiB" test "$IDLE_RSS" -lt 6144
 check "idle CPU ${IDLE_TICKS} ticks (${IDLE_CPU_PCT}% of 30s) is under 0.1%" test "$IDLE_TICKS" -le 2
 
-echo "== 1. 200,000-line HTTP backlog: the SSH path is not starved =="
+echo "== 1. 400,000-line HTTP backlog: the SSH path is not starved =="
 python3 - "$WORK/flood-sample.log" <<'PY'
 import sys
 path = sys.argv[1]
@@ -157,21 +157,24 @@ hit_ips = [f"198.51.{100 + i // 255}.{i % 255 + 1}" for i in range(500)]
 miss_ips = [f"203.0.{113 + i // 255}.{i % 255 + 1}" for i in range(500)]
 line = '{} - - [05/Dec/2026:03:00:00 +0000] "GET /x HTTP/1.1" {} 12 "-" "curl/8" "-"\n'
 with open(path, "w") as f:
-    for i in range(180_000):
+    for i in range(360_000):
         f.write(line.format(hit_ips[i % 500], 401))
-    for i in range(19_000):
+    for i in range(38_000):
         f.write(line.format(miss_ips[i % 500], 200))
-    for _ in range(1_000):
+    for _ in range(2_000):
         f.write(line.format("192.0.2.250", 401))
 PY
 FLOOD_LINES=$(wc -l <"$WORK/flood-sample.log")
 FLOOD_BYTES=$(stat -c%s "$WORK/flood-sample.log")
 HTTP_UNREAD_AT_BAN=-1
-check "the backlog sample is exactly 200,000 lines" test "$FLOOD_LINES" = 200000
+check "the backlog sample is exactly 400,000 lines" test "$FLOOD_LINES" = 400000
+# The two below-threshold attempts happen before the backlog starts: starting the flood
+# first could let it drain while the ssh handshakes are still in progress, which would
+# leave nothing to observe at ban time.
+fail_ssh 2 "nosuch@$SUT4" "$SSH_IP" || fail "the ssh client could not reach sshd during the flood"
 T_FLOOD=$(now_ms)
 cat "$WORK/flood-sample.log" >>"$WORK/flood-live.log" &
 WRITER=$!
-fail_ssh 2 "nosuch@$SUT4" "$SSH_IP" || fail "the ssh client could not reach sshd during the flood"
 T0=$(now_ms)
 ssh_try "nosuch@$SUT4" "$SSH_IP" || fail "the third ssh attempt did not reach sshd"
 if wait_elem s4_all "$SSH_IP" 2; then
@@ -204,7 +207,7 @@ check "the SSH ban was visible before the backlog ended" test "$T_SSH_BAN" -lt "
 PEAK_RSS=$(vm_key "$PID" VmHWM)
 check "peak VmRSS ${PEAK_RSS} KiB is under 25 MiB" test "$PEAK_RSS" -lt 25600
 FLOOD_HITS=$(grep -c ' 401 ' "$WORK/flood-sample.log" || true)
-pass "backlog: 200000 lines, $FLOOD_HITS hit lines, drain ${FLOOD_DRAIN_MS}ms, peak VmRSS ${PEAK_RSS} KiB"
+pass "backlog: 400000 lines, $FLOOD_HITS hit lines, drain ${FLOOD_DRAIN_MS}ms, peak VmRSS ${PEAK_RSS} KiB"
 
 echo "== 2. 100 rounds: threshold to kernel visibility =="
 LAT_FILE="$WORK/latencies.txt"
@@ -247,7 +250,7 @@ with open(ips, "w") as f:
     f.write("\n".join(addresses) + "\n")
 PY
 T_STORM=$(now_ms)
-if wait_for 'test "$(nft_sut -j list set inet rustban s4_8081 2>/dev/null | jq "[.nftables[]|.set?.elem[]?|if type==\"string\" then . else .elem.val? end]|length")" = 500' 5; then
+if wait_for 'test "$(nft_sut -j list set inet rustsentinel s4_8081 2>/dev/null | jq "[.nftables[]|.set?.elem[]?|if type==\"string\" then . else .elem.val? end]|length")" = 500' 5; then
     STORM_MS=$(( $(now_ms) - T_STORM ))
     pass "500 addresses entered the kernel set in ${STORM_MS}ms"
 else
@@ -255,7 +258,7 @@ else
     fail "the 500-address storm did not complete"
 fi
 check "the storm took under 1.5s" test "$STORM_MS" -lt 1500
-nft_sut -j list set inet rustban s4_8081 2>/dev/null | jq -r '[.nftables[]|.set?.elem[]?|if type=="string" then . else .elem.val? end]|.[]' | sort >"$WORK/storm-got.txt"
+nft_sut -j list set inet rustsentinel s4_8081 2>/dev/null | jq -r '[.nftables[]|.set?.elem[]?|if type=="string" then . else .elem.val? end]|.[]' | sort >"$WORK/storm-got.txt"
 sort "$WORK/storm-ips.txt" >"$WORK/storm-want.txt"
 check "all 500 addresses are present, none lost" diff -q "$WORK/storm-want.txt" "$WORK/storm-got.txt"
 
@@ -375,7 +378,7 @@ echo "== record =="
     echo "bench_idle_rss_kib=$IDLE_RSS"
     echo "bench_idle_cpu_ticks=$IDLE_TICKS"
     echo "bench_idle_cpu_pct=$IDLE_CPU_PCT"
-    echo "bench_flood_lines=200000"
+    echo "bench_flood_lines=400000"
     echo "bench_flood_hits=$FLOOD_HITS"
     echo "bench_flood_bytes=$FLOOD_BYTES"
     echo "bench_flood_drain_ms=$FLOOD_DRAIN_MS"
@@ -395,12 +398,12 @@ echo "== record =="
     echo "bench_kill_restart=ok"
     echo "bench_state_write_fault=ok"
     echo "bench_nft_fault=ok"
-} | tee "$RUSTBAN_WORK/records/bench-stage4-$(date -u +%Y%m%dT%H%M%SZ).txt"
+} | tee "$RUSTSENTINEL_WORK/records/bench-stage4-$(date -u +%Y%m%dT%H%M%SZ).txt"
 
 echo "== teardown =="
 rb_stop
 sshd_stop
 chattr -i "$STATE_DIR" 2>/dev/null || true
-nft_sut list tables | grep -q 'table inet rustban' && nft_sut delete table inet rustban
+nft_sut list tables | grep -q 'table inet rustsentinel' && nft_sut delete table inet rustsentinel
 "$H" check-main || fail "main namespace changed"
 stage_done stage4

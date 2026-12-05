@@ -1,13 +1,13 @@
 # Changelog
 
-All notable changes to rustban. The format follows Keep a Changelog; the project uses
+All notable changes to RustSentinel. The format follows Keep a Changelog; the project uses
 semantic versioning once the 1.0 line starts.
 
 ## 1.0.0 - 2026-12-05
 
 First stable release.
 
-- One nftables table (`inet rustban`) with a `prerouting` chain at priority `-110`, before
+- One nftables table (`inet rustsentinel`) with a `prerouting` chain at priority `-110`, before
   DNAT; per-scope IPv4/IPv6 sets (`s4_*`, `s6_*`), kernel allow sets, and one drop rule per
   scope.
 - SSH, nginx access, nginx `limit_req`, Caddy JSON and custom byte-regex presets; web jails

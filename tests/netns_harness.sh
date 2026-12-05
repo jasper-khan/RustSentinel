@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rustban test topology: ns_atk (attacker) -> ns_sut (system under test) -> ns_dst (backend).
+# rustsentinel test topology: ns_atk (attacker) -> ns_sut (system under test) -> ns_dst (backend).
 # The host's main namespace is never touched: management sshd and its ruleset stay as they are.
 #
 # usage: tests/netns_harness.sh up|down|status|baseline|check-main
@@ -19,8 +19,8 @@ export ATK4=10.200.99.2 ATK6=fd00:200:99::2 ATK6B=fd00:200:99::3
 export SUT4=10.200.99.1 SUT6=fd00:200:99::1
 export DST4=10.200.100.2
 export SUT_SSH_PORT=2222 SUT_ECHO_PORT=2223 SUT_OTHER_PORT=8081 SUT_PUB_PORT=8080 DST_WEB_PORT=80
-export RUSTBAN_WORK="${RUSTBAN_WORK:-/data/rustban-dev}"
-BASELINE="$RUSTBAN_WORK/baseline"
+export RUSTSENTINEL_WORK="${RUSTSENTINEL_WORK:-/data/rustsentinel-dev}"
+BASELINE="$RUSTSENTINEL_WORK/baseline"
 
 need_root() { [ "$(id -u)" = 0 ] || { echo "netns_harness: run as root (sudo)" >&2; exit 1; }; }
 x() { echo "+ $*"; "$@"; }
@@ -31,7 +31,7 @@ normalize_ruleset() { nft list ruleset 2>/dev/null | sed -E 's/counter packets [
 
 # ---- test library for the stage scripts: eval "$(tests/netns_harness.sh lib)" ----
 # A stage script sets ROOT, BIN and CFG, calls stage_init, and uses the rest from there.
-export SSH_TIMEOUT=3 SSHD_UNIT=rustban-test-sshd
+export SSH_TIMEOUT=3 SSHD_UNIT=rustsentinel-test-sshd
 ELEM_JQ='
     def val: if type == "object" and has("prefix") then "\(.prefix.addr)/\(.prefix.len)" else . end;
     [.nftables[] | .set? // empty | .elem[]? |
@@ -59,47 +59,47 @@ stage_init() {
     [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
     local name=$1 stamp
     if pgrep -f "$BIN run" >/dev/null 2>&1; then
-        echo "a rustban daemon is still running; stop it first:" >&2
+        echo "a rustsentinel daemon is still running; stop it first:" >&2
         pgrep -af "$BIN run" >&2
         exit 3
     fi
     stamp=$(date +%Y%m%dT%H%M%S)
-    WORK="$RUSTBAN_WORK/runs/$name-$stamp"
+    WORK="$RUSTSENTINEL_WORK/runs/$name-$stamp"
     # A unit name of this run alone: a unit an earlier run left behind cannot be in the way.
-    SSHD_UNIT="rustban-test-sshd-$$"
-    mkdir -p "$WORK" "$RUSTBAN_WORK/records"
+    SSHD_UNIT="rustsentinel-test-sshd-$$"
+    mkdir -p "$WORK" "$RUSTSENTINEL_WORK/records"
     STATE_DIR="$WORK/state"
     SOCK="$WORK/control.sock"
     NFT=/usr/sbin/nft
     DAEMON_LOG="$WORK/daemon.log"
-    exec > >(tee -a "$RUSTBAN_WORK/records/$name-$stamp.log") 2>&1
+    exec > >(tee -a "$RUSTSENTINEL_WORK/records/$name-$stamp.log") 2>&1
     echo "== $name: $(date -u +%FT%TZ), $("$BIN" --version), kernel $(uname -r), $(nft --version | head -1), $(sshd -V 2>&1 | head -1) =="
-    nft_sut list tables | grep -q 'table inet rustban' && nft_sut delete table inet rustban
+    nft_sut list tables | grep -q 'table inet rustsentinel' && nft_sut delete table inet rustsentinel
     return 0
 }
 stage_done() {
     echo "== $1: $PASS passed, $FAIL failed =="
     ((${#FAILED[@]} == 0)) || printf 'failed: %s\n' "${FAILED[@]}"
-    printf '%s %s passed=%d failed=%d\n' "$1" "${WORK##*/}" "$PASS" "$FAIL" >>"$RUSTBAN_WORK/records/summary.txt"
+    printf '%s %s passed=%d failed=%d\n' "$1" "${WORK##*/}" "$PASS" "$FAIL" >>"$RUSTSENTINEL_WORK/records/summary.txt"
     ((FAIL == 0))
 }
 
 # The drill installs a unit, an account and paths on the host itself. A marker in the state
 # directory records that these resources belong to the drill; without it, existing resources
 # may be a real installation the drill must never wipe.
-DRILL_MARKER=/var/lib/rustban/.rustban-drill-owned
+DRILL_MARKER=/var/lib/rustsentinel/.rustsentinel-drill-owned
 drill_guard() {
     [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
     [ -e "$DRILL_MARKER" ] && return 0
     local conflicts=() path
-    for path in /usr/local/sbin/rustban /etc/systemd/system/rustban.service /etc/rustban /var/lib/rustban /run/rustban; do
+    for path in /usr/local/sbin/rustsentinel /etc/systemd/system/rustsentinel.service /etc/rustsentinel /var/lib/rustsentinel /run/rustsentinel; do
         [ -e "$path" ] && conflicts+=("$path")
     done
-    id rustban >/dev/null 2>&1 && conflicts+=("the rustban account")
-    systemctl list-unit-files 'rustban*' --no-legend 2>/dev/null | grep -q . && conflicts+=("a rustban systemd unit")
-    nft list table inet rustban >/dev/null 2>&1 && conflicts+=("nft table inet rustban in the main namespace")
-    if ns_exists "$SUT" && ip netns exec "$SUT" nft list table inet rustban >/dev/null 2>&1; then
-        conflicts+=("nft table inet rustban in $SUT")
+    id rustsentinel >/dev/null 2>&1 && conflicts+=("the rustsentinel account")
+    systemctl list-unit-files 'rustsentinel*' --no-legend 2>/dev/null | grep -q . && conflicts+=("a rustsentinel systemd unit")
+    nft list table inet rustsentinel >/dev/null 2>&1 && conflicts+=("nft table inet rustsentinel in the main namespace")
+    if ns_exists "$SUT" && ip netns exec "$SUT" nft list table inet rustsentinel >/dev/null 2>&1; then
+        conflicts+=("nft table inet rustsentinel in $SUT")
     fi
     if ((${#conflicts[@]})); then
         echo "refusing to run: these resources exist and were not created by this drill:" >&2
@@ -109,17 +109,17 @@ drill_guard() {
     fi
 }
 drill_claim() {
-    install -d -m 0700 /var/lib/rustban
+    install -d -m 0700 /var/lib/rustsentinel
     : >"$DRILL_MARKER"
 }
 
-# nft inside ns_sut, and questions about the rustban table.
+# nft inside ns_sut, and questions about the rustsentinel table.
 nft_sut() { ip netns exec "$SUT" nft "$@"; }
 # Seconds left on SET's element ADDR ("permanent" for one without end, "absent" when gone).
-elem_left() { nft_sut -j list set inet rustban "$1" | jq -r --arg a "$2" "$ELEM_JQ"; }
+elem_left() { nft_sut -j list set inet rustsentinel "$1" | jq -r --arg a "$2" "$ELEM_JQ"; }
 # Packets the drop rule of SET counted.
-drop_packets() { nft_sut list chain inet rustban prerouting | awk -v s="@${1:-s4_all}" 'index($0, s " counter") { for (i = 1; i <= NF; i++) if ($i == "packets") print $(i + 1) }'; }
-table_present() { nft_sut list tables | grep -q 'table inet rustban'; }
+drop_packets() { nft_sut list chain inet rustsentinel prerouting | awk -v s="@${1:-s4_all}" 'index($0, s " counter") { for (i = 1; i <= NF; i++) if ($i == "packets") print $(i + 1) }'; }
+table_present() { nft_sut list tables | grep -q 'table inet rustsentinel'; }
 
 # The CLI, run inside ns_sut against this stage's daemon (or offline when it is stopped).
 rb() { ip netns exec "$SUT" "$BIN" "$@" -c "$CFG" --state-dir "$STATE_DIR" --socket "$SOCK" --nft "$NFT"; }
@@ -263,7 +263,7 @@ up)
     x ip -n "$SUT" addr add fd00:200:99::1/64 dev "$SUT_IN"
     x ip -n "$SUT" addr add 10.200.100.1/24 dev "$SUT_OUT"
     x ip -n "$DST" addr add 10.200.100.2/24 dev "$DST_IF"
-    # Published port 8080 on the sut is DNATed to the backend web port: rustban must
+    # Published port 8080 on the sut is DNATed to the backend web port: rustsentinel must
     # match the pre-DNAT port 8080 from prerouting -110, ahead of dstnat at -100.
     ip netns exec "$SUT" sysctl -qw net.ipv4.ip_forward=1
     ip netns exec "$SUT" nft -f - <<'EOF'
@@ -322,7 +322,7 @@ env)
 export ATK=$ATK SUT=$SUT DST=$DST ATK_IF=$ATK_IF SUT_IN=$SUT_IN SUT_OUT=$SUT_OUT DST_IF=$DST_IF
 export ATK4=$ATK4 ATK6=$ATK6 ATK6B=$ATK6B SUT4=$SUT4 SUT6=$SUT6 DST4=$DST4
 export SUT_SSH_PORT=$SUT_SSH_PORT SUT_ECHO_PORT=$SUT_ECHO_PORT SUT_OTHER_PORT=$SUT_OTHER_PORT SUT_PUB_PORT=$SUT_PUB_PORT DST_WEB_PORT=$DST_WEB_PORT
-export RUSTBAN_WORK=$RUSTBAN_WORK
+export RUSTSENTINEL_WORK=$RUSTSENTINEL_WORK
 EOF
     ;;
 lib)
@@ -350,10 +350,10 @@ check-main)
         echo "FAIL: main namespace table list differs from the Stage 0 baseline"
         rc=1
     fi
-    if [ -e /run/netns/"$SUT" ] && ip netns exec "$SUT" nft list ruleset | grep -q 'inet rustban'; then
+    if [ -e /run/netns/"$SUT" ] && ip netns exec "$SUT" nft list ruleset | grep -q 'inet rustsentinel'; then
         : # the table under test lives in ns_sut, which is expected
-    elif nft list tables | grep -q 'inet rustban'; then
-        echo "FAIL: table inet rustban found in the main namespace"
+    elif nft list tables | grep -q 'inet rustsentinel'; then
+        echo "FAIL: table inet rustsentinel found in the main namespace"
         rc=1
     fi
     ((rc == 0)) && echo "PASS: main namespace ruleset and table list match the Stage 0 baseline"

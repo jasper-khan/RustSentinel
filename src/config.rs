@@ -16,9 +16,9 @@ use crate::matcher::{normalize_path, Cidr, Matcher, LOOPBACK};
 use crate::state::{format_duration, parse_duration, Ms, SECOND, WEEK};
 use crate::tracker::backoff;
 
-pub const DEFAULT_CONFIG: &str = "/etc/rustban/config.toml";
-pub const DEFAULT_STATE_DIR: &str = "/var/lib/rustban";
-pub const DEFAULT_SOCKET: &str = "/run/rustban/control.sock";
+pub const DEFAULT_CONFIG: &str = "/etc/rustsentinel/config.toml";
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/rustsentinel";
+pub const DEFAULT_SOCKET: &str = "/run/rustsentinel/control.sock";
 pub const DEFAULT_NFT: &str = "/usr/sbin/nft";
 /// The jail hand-issued bans belong to; a configuration cannot use the name.
 pub const MANUAL_JAIL: &str = "manual";
@@ -671,7 +671,7 @@ fn checked_weight(weight: u32, field: &str) -> Result<u32, String> {
     Ok(weight)
 }
 
-/// What `rustban check` prints: every jail's effective settings, then the notices a reverse
+/// What `rustsentinel check` prints: every jail's effective settings, then the notices a reverse
 /// proxy or a CDN in front of the server makes necessary.
 pub fn report(cfg: &Config) -> String {
     let mut out = String::new();

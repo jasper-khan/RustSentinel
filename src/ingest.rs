@@ -26,7 +26,7 @@ use crate::Msg;
 pub const MAX_LINE: usize = 32 * 1024;
 const CHUNK: usize = 64 * 1024;
 const TICK: Duration = Duration::from_millis(500);
-/// Lines read in one wake-up above this mean the source is running ahead of rustban.
+/// Lines read in one wake-up above this mean the source is running ahead of rustsentinel.
 const BACKLOG_LINES: usize = 50_000;
 /// More than one malformed line per this many is not reported again.
 const MALFORMED_EVERY: u64 = 1000;
@@ -622,7 +622,7 @@ impl SourceHandle {
                 let follow = Follow::new(path.clone())?;
                 let stop = stop.clone();
                 thread::Builder::new()
-                    .name("rustban-tail".into())
+                    .name("rustsentinel-tail".into())
                     .spawn(move || file_loop(ctx, follow, stop))?
             }
             LogSource::Journal(unit) => {
@@ -631,7 +631,7 @@ impl SourceHandle {
                     .ok_or_else(|| io::Error::other("journalctl not found in /usr/bin or /bin"))?;
                 let (stop, pipe) = (stop.clone(), pipe.clone());
                 thread::Builder::new()
-                    .name("rustban-journal".into())
+                    .name("rustsentinel-journal".into())
                     .spawn(move || journal_loop(ctx, journalctl, unit, pipe, stop))?
             }
         };
@@ -658,7 +658,7 @@ impl SourceHandle {
     }
 }
 
-/// `rustban __follow -- CMD ARGS...`: runs CMD with the caller's stdio until it exits, or
+/// `rustsentinel __follow -- CMD ARGS...`: runs CMD with the caller's stdio until it exits, or
 /// until stdin closes (the parent is gone, or asked for a stop), then kills it. That is how
 /// the daemon owns journalctl's lifetime without unsafe code: it only has to drop a pipe.
 enum FollowEvent {
@@ -668,7 +668,7 @@ enum FollowEvent {
 
 pub fn follow(args: &[String]) -> i32 {
     let Some((program, args)) = args.split_first() else {
-        eprintln!("rustban __follow: no command given");
+        eprintln!("rustsentinel __follow: no command given");
         return 2;
     };
     let mut command = Command::new(program);
@@ -676,7 +676,7 @@ pub fn follow(args: &[String]) -> i32 {
     let child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
-            eprintln!("rustban __follow: cannot start {program}: {e}");
+            eprintln!("rustsentinel __follow: cannot start {program}: {e}");
             return 1;
         }
     };

@@ -7,7 +7,7 @@
 # usage: sudo tests/stage2_web_dnat_e2e.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${RUSTBAN_BIN:-$ROOT/target/release/rustban}"
+BIN="${RUSTSENTINEL_BIN:-$ROOT/target/release/rustsentinel}"
 H="$ROOT/tests/netns_harness.sh"
 eval "$($H env)"
 eval "$($H lib)"
@@ -638,6 +638,6 @@ check "state and kernel still agree" status_says "0 difference(s) between state 
 rb_stop
 web_stop
 sshd_stop
-nft_sut list tables | grep -q 'table inet rustban' && nft_sut delete table inet rustban
+nft_sut list tables | grep -q 'table inet rustsentinel' && nft_sut delete table inet rustsentinel
 "$H" check-main || fail "main namespace changed"
 stage_done stage2

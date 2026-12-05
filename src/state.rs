@@ -202,7 +202,7 @@ impl State {
             serde_json::from_str(&text).map_err(|e| format!("{name} is not valid state: {e}"))?;
         if loaded.format != FORMAT {
             return Err(format!(
-                "{name} has state format {} but this rustban reads format {FORMAT}",
+                "{name} has state format {} but this rustsentinel reads format {FORMAT}",
                 loaded.format
             ));
         }
@@ -503,7 +503,7 @@ pub fn lock_writer(dir: &Path, wait: Duration) -> Result<Lock, String> {
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(format!(
-                    "{} is locked by another rustban process (daemon running or starting)",
+                    "{} is locked by another rustsentinel process (daemon running or starting)",
                     path.display()
                 ))
             }
@@ -530,7 +530,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("rustban-test-{tag}-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("rustsentinel-test-{tag}-{}-{nonce}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
     }
@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn writer_lock_is_exclusive_across_processes() {
         // Re-executes this test binary as the process that holds the lock.
-        let Ok(dir) = std::env::var("RUSTBAN_LOCK_CHILD") else {
+        let Ok(dir) = std::env::var("RUSTSENTINEL_LOCK_CHILD") else {
             let dir = scratch("lock");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -735,7 +735,7 @@ mod tests {
                     "state::tests::writer_lock_is_exclusive_across_processes",
                     "--nocapture",
                 ])
-                .env("RUSTBAN_LOCK_CHILD", &dir)
+                .env("RUSTSENTINEL_LOCK_CHILD", &dir)
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();

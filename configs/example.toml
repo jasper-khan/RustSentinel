@@ -1,8 +1,8 @@
-# rustban example configuration.
+# rustsentinel example configuration.
 #
-# Copy it to /etc/rustban/config.toml, edit the log paths, then run
-#   rustban check -c /etc/rustban/config.toml
-# Every enabled file source must be readable by the jail's process. `rustban check` says so
+# Copy it to /etc/rustsentinel/config.toml, edit the log paths, then run
+#   rustsentinel check -c /etc/rustsentinel/config.toml
+# Every enabled file source must be readable by the jail's process. `rustsentinel check` says so
 # before the service starts. Disabled jails are ignored: enable only what is installed.
 
 # How often the daemon compares the kernel with the state (seconds). A deleted table, a
@@ -69,7 +69,7 @@ log = "/var/log/nginx/access.log"
 # Web presets report only until you confirm what the address field means. Set enforce when
 # the peer is the client itself.
 mode = "report_only"
-# Ban the public port, not the container's internal one: rustban sees packets before DNAT.
+# Ban the public port, not the container's internal one: rustsentinel sees packets before DNAT.
 ports = [80, 443]
 window = "1m"
 threshold = 10

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! rustban: brute-force protection for a single Linux host, backed by nftables.
+//! rustsentinel: brute-force protection for a single Linux host, backed by nftables.
 //!
 //! One process is the only writer of nftables and of `state.json`: the daemon while it runs,
 //! otherwise an offline CLI holding the same lock. This file holds the CLI and the daemon's
@@ -41,14 +41,14 @@ const MICRO_BATCH: Duration = Duration::from_millis(50);
 const QUEUE: usize = 4096;
 
 const USAGE: &str = "\
-rustban <run|check|test|status|ban|unban|reload> [options]
+rustsentinel <run|check|test|status|ban|unban|reload> [options]
 
 options, before or after the subcommand:
-  -c, --config FILE     configuration file (default /etc/rustban/config.toml)
+  -c, --config FILE     configuration file (default /etc/rustsentinel/config.toml)
       --state-dir DIR   state directory holding state.json and the writer lock
-                        (default /var/lib/rustban)
+                        (default /var/lib/rustsentinel)
       --socket PATH     control socket of the running daemon
-                        (default /run/rustban/control.sock)
+                        (default /run/rustsentinel/control.sock)
       --nft PATH        nftables binary (default /usr/sbin/nft)
   -h, --help            print this help
       --version         print the version
@@ -204,7 +204,7 @@ struct Engine {
 macro_rules! audit {
     ($level:expr, $event:expr $(, $name:literal = $value:expr)* $(,)?) => {{
         let mut line = format!(
-            "{} rustban[{}] {} event={}",
+            "{} rustsentinel[{}] {} event={}",
             state::format_iso(now_ms()),
             std::process::id(),
             $level,
@@ -235,7 +235,7 @@ fn load_config(path: &Path) -> Result<Config, String> {
 }
 
 fn fail(text: impl Display) -> ExitCode {
-    eprintln!("rustban: {text}");
+    eprintln!("rustsentinel: {text}");
     ExitCode::FAILURE
 }
 
@@ -254,7 +254,7 @@ fn remaining(ban: &Ban, now: Ms) -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "__follow") {
-        // Internal: `rustban __follow -- CMD...` keeps CMD alive only as long as stdin is open.
+        // Internal: `rustsentinel __follow -- CMD...` keeps CMD alive only as long as stdin is open.
         let rest = if args.get(1).is_some_and(|arg| arg == "--") {
             &args[2..]
         } else {
@@ -267,13 +267,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--version") {
-        println!("rustban {}", env!("CARGO_PKG_VERSION"));
+        println!("rustsentinel {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let opts = match parse_args(&args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("rustban: {e}");
+            eprintln!("rustsentinel: {e}");
             return ExitCode::from(2);
         }
     };
@@ -317,7 +317,7 @@ fn check(opts: &Opts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `rustban test`: the jail's matcher and scoring run over a sample, with the sample's own
+/// `rustsentinel test`: the jail's matcher and scoring run over a sample, with the sample's own
 /// time stamps. Needs neither root nor nftables.
 fn dry_run(opts: &Opts, jail: &str, file: &Path) -> ExitCode {
     let cfg = match load_config(&opts.config) {
@@ -596,7 +596,7 @@ fn run(opts: &Opts) -> ExitCode {
     if let Ok(mut signals) = signals {
         let tx = tx.clone();
         let _ = std::thread::Builder::new()
-            .name("rustban-signals".into())
+            .name("rustsentinel-signals".into())
             .spawn(move || {
                 for signal in signals.forever() {
                     if tx.send(Msg::Signal(signal)).is_err() {
@@ -763,7 +763,7 @@ impl Engine {
                 // needs a repair, not another try.
                 self.reconcile_soon = !matches!(e, FwError::Transient(_));
                 self.retry_later();
-                return Err(format!("state saved, but nft did not apply it ({e}); `rustban status` shows the difference and the next reconcile converges"));
+                return Err(format!("state saved, but nft did not apply it ({e}); `rustsentinel status` shows the difference and the next reconcile converges"));
             }
         }
         self.believed = Some(by_name(&self.scopes(), &desired));
@@ -1122,7 +1122,7 @@ impl Engine {
         if !unreadable.is_empty() {
             return Err(unreadable.join("\n"));
         }
-        let tx = self.tx.clone().ok_or("this rustban does not follow logs")?;
+        let tx = self.tx.clone().ok_or("this rustsentinel does not follow logs")?;
         // Start every new source first: a refused source has to leave the old
         // configuration (and its kernel state) exactly as it was.
         let mut started = Vec::new();
@@ -1485,9 +1485,9 @@ mod tests {
     #[test]
     fn defaults_point_at_the_installed_layout() {
         let o = p(&["status"]).unwrap();
-        assert_eq!(o.config, PathBuf::from("/etc/rustban/config.toml"));
-        assert_eq!(o.state_dir, PathBuf::from("/var/lib/rustban"));
-        assert_eq!(o.socket, PathBuf::from("/run/rustban/control.sock"));
+        assert_eq!(o.config, PathBuf::from("/etc/rustsentinel/config.toml"));
+        assert_eq!(o.state_dir, PathBuf::from("/var/lib/rustsentinel"));
+        assert_eq!(o.socket, PathBuf::from("/run/rustsentinel/control.sock"));
         assert_eq!(o.nft, PathBuf::from("/usr/sbin/nft"));
     }
 
@@ -1579,7 +1579,7 @@ mod tests {
     #[test]
     fn a_failed_manual_save_restores_the_persistence_flags() {
         let mut engine = engine(SSHD);
-        engine.state_path = PathBuf::from("/nonexistent-rustban-test/state.json");
+        engine.state_path = PathBuf::from("/nonexistent-rustsentinel-test/state.json");
         assert!(engine.manual_ban("203.0.113.5", "5m").is_err());
         assert!(engine.state.is_empty());
         assert!(engine.persisted);

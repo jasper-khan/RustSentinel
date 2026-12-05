@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Stage 1: SSH end to end. A real sshd in ns_sut, real ssh clients in ns_atk and rustban in
+# Stage 1: SSH end to end. A real sshd in ns_sut, real ssh clients in ns_atk and rustsentinel in
 # between: a ban raised by real authentication failures, hand-issued bans and unbans, the
 # single writer's lock, restarts and table rebuilds, refused nft calls, IPv6 and the cold start.
 #
 # usage: sudo tests/stage1_ssh_e2e.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${RUSTBAN_BIN:-$ROOT/target/release/rustban}"
+BIN="${RUSTSENTINEL_BIN:-$ROOT/target/release/rustsentinel}"
 H="$ROOT/tests/netns_harness.sh"
 eval "$($H env)"
 eval "$($H lib)"
@@ -74,7 +74,7 @@ echo "== 6b. EOF cold start: old failures never ban =="
 fail_ssh 2 "nosuch@$SUT4" && pass "two refusals from $A before the daemon runs (below the threshold)" || fail "sshd did not answer"
 fail_ssh 5 "nosuch@$SUT4" "$X" && pass "five refusals from $X before the daemon runs" || fail "sshd did not answer"
 rb_start || { fail "the daemon did not start"; stage_done stage1; exit 1; }
-pass "rustban runs in ns_sut with the journal of $SSHD_UNIT as its source"
+pass "rustsentinel runs in ns_sut with the journal of $SSHD_UNIT as its source"
 sleep 2.5
 check "nothing was banned from lines written before the start" status_says "no active bans"
 
@@ -109,8 +109,8 @@ check "status no longer lists $A" status_lacks "$A"
 check "$A is reachable again" ssh_try "nosuch@$SUT4"
 rb ban "$KEPT" 5m >/dev/null || fail "ban of the kept address failed"
 KEPT_UNTIL=$(ban_until "$KEPT" manual)
-nft_sut delete table inet rustban
-table_present && fail "the table was not deleted" || pass "the whole table inet rustban is deleted in ns_sut"
+nft_sut delete table inet rustsentinel
+table_present && fail "the table was not deleted" || pass "the whole table inet rustsentinel is deleted in ns_sut"
 if wait_for table_present 8; then pass "the background rebuild recreated the table without any new log line"; else fail "the table was not rebuilt"; fi
 check "the lifted address did not come back with the rebuild" test "$(elem_left s4_all "$A")" = absent
 check "the other ban is back in the rebuilt table" between 290 "$(elem_left s4_all "$KEPT")" 301
@@ -125,7 +125,7 @@ check "state and kernel agree after the restart" status_says "0 difference(s) be
 
 echo "== 3b. one writer at a time =="
 ip netns exec "$SUT" "$BIN" run -c "$CFG" --state-dir "$STATE_DIR" --socket "$WORK/second.sock" --nft "$NFT" >"$WORK/second.log" 2>&1
-check "a second daemon on the same state directory refuses to start" grep -q "locked by another rustban process" "$WORK/second.log"
+check "a second daemon on the same state directory refuses to start" grep -q "locked by another rustsentinel process" "$WORK/second.log"
 runuser -u user -- "$BIN" status --socket "$SOCK" --state-dir "$STATE_DIR" --nft "$NFT" >"$WORK/unprivileged.log" 2>&1
 check "a user without rights on the socket is refused and told why" bash -c 'grep -q "cannot reach the daemon" "$1" && grep -q "Permission denied" "$1"' _ "$WORK/unprivileged.log"
 rb_stop
@@ -138,7 +138,7 @@ rb_start 3 && fail "a daemon started although offline maintenance held the lock"
 wait "$SLOW"
 NFT="$WORK/nft"
 check "the offline order that held the lock completed" between 100 "$(elem_left s4_all "$Z")" 121
-check "the refused start says the lock is taken" bash -c 'tail -n 3 "$1" | grep -q "locked by another rustban process"' _ "$DAEMON_LOG"
+check "the refused start says the lock is taken" bash -c 'tail -n 3 "$1" | grep -q "locked by another rustsentinel process"' _ "$DAEMON_LOG"
 rb_start || { fail "restart after offline maintenance failed"; stage_done stage1; exit 1; }
 check "after offline maintenance a restart finds kernel and state in agreement" status_says "0 difference(s) between state and kernel"
 rb unban "$Z" >/dev/null
@@ -180,7 +180,7 @@ wait_for 'test "$(elem_left s4_all '"$D"')" != absent' 3 || fail "$D was not ban
 check "the first offence is banned for 20s" between 15 "$(elem_left s4_all "$D")" 21
 FIRST_UNTIL=$(ban_until "$D" sshd)
 rb_stop
-nft_sut delete table inet rustban
+nft_sut delete table inet rustsentinel
 rb_start || { fail "restart after the table loss failed"; stage_done stage1; exit 1; }
 SECOND_UNTIL=$(ban_until "$D" sshd)
 check "the ban's end time survived stop, table loss and restart" bash -c '(($1 - $2 <= 2000)) && (($1 >= $2))' _ "$SECOND_UNTIL" "$FIRST_UNTIL"
@@ -193,7 +193,7 @@ if wait_for 'test "$(elem_left s4_all '"$D"')" != absent' 8; then
 else
     fail "$D was not banned again"
     echo "diag: elem_left=$(elem_left s4_all "$D")"
-    nft_sut list set inet rustban s4_all
+    nft_sut list set inet rustsentinel s4_all
     rb status | sed -n '1,6p'
     tail -n 6 "$DAEMON_LOG"
 fi
@@ -207,7 +207,7 @@ if wait_for 'test "$(elem_left s6_all fd00:200:99::/64)" != absent' 3; then pass
 if blocked "nosuch@$SUT6" "$ATK6B"; then pass "$ATK6B, another address of the same /64, is blocked too"; else fail "the neighbouring address was not blocked"; fi
 fail_ssh 5 "nosuch@$SUT4" "$WHITE" && pass "five refusals from the whitelisted $WHITE reached sshd" || fail "sshd did not answer"
 check "the whitelist keeps $WHITE out of the ban list (user space)" status_lacks "$WHITE"
-nft_sut add element inet rustban s4_all "{ $WHITE }"
+nft_sut add element inet rustsentinel s4_all "{ $WHITE }"
 if ssh_try "nosuch@$SUT4" "$WHITE"; then pass "a forced element cannot block a whitelisted address: the allow rule returns first (kernel)"; else fail "the whitelisted address was blocked"; fi
 rb unban "$ATK6" >/dev/null && check "the /64 is reachable again from $ATK6B" ssh_try "nosuch@$SUT6" "$ATK6B" || fail "unban of the /64 failed"
 
@@ -226,13 +226,13 @@ rb_start || { fail "restart with the file source failed"; stage_done stage1; exi
 sleep 2.5
 check "old lines of the file do not ban at startup" status_lacks "$F"
 fail_ssh 3 "nosuch@$SUT4" "$F" || fail "sshd did not answer three attempts from $F"
-if wait_for 'test "$(elem_left s4_all '"$F"')" != absent' 6; then pass "failures reach rustban through the syslog-format file and ban $F"; else fail "$F was not banned from the file source"; fi
+if wait_for 'test "$(elem_left s4_all '"$F"')" != absent' 6; then pass "failures reach rustsentinel through the syslog-format file and ban $F"; else fail "$F was not banned from the file source"; fi
 check "the file line that was counted has the sshd-session tag" grep -q "sshd-session\[[0-9]*\]: Failed password for invalid user nosuch from $F " "$WORK/auth.log"
 SAMPLE="$WORK/sample.log"
 # Only the lines of the live attack: the four hand-written ones above belong to the cold start.
 grep "Failed password for invalid user nosuch from $F " "$WORK/auth.log" >"$SAMPLE"
 runuser -u user -- "$BIN" test -c "$CFG" --jail sshd "$SAMPLE" >"$WORK/test.out" 2>&1
-check "rustban test needs no root and reports the ban the daemon raised" bash -c 'grep -q "would ban 1 time(s), 1 address(es)" "$1" && grep -q "hit(s) from 1 address" "$1" && grep -q "  *$2 " "$1"' _ "$WORK/test.out" "$F"
+check "rustsentinel test needs no root and reports the ban the daemon raised" bash -c 'grep -q "would ban 1 time(s), 1 address(es)" "$1" && grep -q "hit(s) from 1 address" "$1" && grep -q "  *$2 " "$1"' _ "$WORK/test.out" "$F"
 check "the time stamps of the sample were read" bash -c '! grep -q "carry no time stamp" "$1"' _ "$WORK/test.out"
 
 echo "== teardown =="
@@ -241,7 +241,7 @@ echo_stop
 kill "$BRIDGE_PID" 2>/dev/null
 BRIDGE_PID=
 sshd_stop
-nft_sut list tables | grep -q 'table inet rustban' && nft_sut delete table inet rustban
+nft_sut list tables | grep -q 'table inet rustsentinel' && nft_sut delete table inet rustsentinel
 sleep 0.3
 pgrep -af "$BIN __follow|journalctl -f -n 0" | grep -v pgrep && fail "a follower or journalctl outlived the daemon" || pass "no follower process or journalctl outlives the daemon"
 "$H" check-main || fail "main namespace changed"

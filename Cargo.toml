@@ -1,5 +1,5 @@
 [package]
-name = "rustban"
+name = "rustsentinel"
 version = "1.0.0"
 edition = "2021"
 description = "Brute-force protection for a single Linux host, backed by nftables"

@@ -6,7 +6,7 @@
 # usage: sudo tests/stage3_ops_e2e.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${RUSTBAN_BIN:-$ROOT/target/release/rustban}"
+BIN="${RUSTSENTINEL_BIN:-$ROOT/target/release/rustsentinel}"
 H="$ROOT/tests/netns_harness.sh"
 eval "$($H env)"
 eval "$($H lib)"
@@ -279,7 +279,7 @@ ban_time_factor = 1.0
 EOF
 rb reload >/dev/null 2>&1 || fail "the multi-port reload was refused"
 check "the two-port rule is recognised as structure ok" status_says "structure ok"
-check "the multi-port set exists in the kernel" nft_sut list set inet rustban s4_8080_8081
+check "the multi-port set exists in the kernel" nft_sut list set inet rustsentinel s4_8080_8081
 sleep 2.5
 check "two reconcile cycles did not rebuild the multi-port rules" test "$(count_log "event=self_healed")" = "$SELF"
 write_base
@@ -301,14 +301,14 @@ if rb reload >"$WORK/reload.out" 2>&1; then
 else
     fail "a reload that removes one entry port failed"; cat "$WORK/reload.out"
 fi
-check "the old multi-port set is gone" test -z "$(nft_sut list set inet rustban s4_8080_8081 2>/dev/null)"
-check "the remaining port set exists" nft_sut list set inet rustban s4_8081
+check "the old multi-port set is gone" test -z "$(nft_sut list set inet rustsentinel s4_8080_8081 2>/dev/null)"
+check "the remaining port set exists" nft_sut list set inet rustsentinel s4_8081
 check "the new rule layout is structure ok" status_says "structure ok"
 sleep 2.5
 check "the scope change did not leave a rebuild loop" test "$(count_log "event=self_healed")" = "$SELF"
 write_base
 rb reload >/dev/null 2>&1 || fail "the reload that removes the web jail failed"
-check "the remaining port set is gone" test -z "$(nft_sut list set inet rustban s4_8081 2>/dev/null)"
+check "the remaining port set is gone" test -z "$(nft_sut list set inet rustsentinel s4_8081 2>/dev/null)"
 check "the daemon still has a clean structure" status_says "structure ok"
 
 echo "== 2. a valid reload updates the kernel allow list and keeps bans =="
@@ -386,7 +386,7 @@ wait_elem s4_all "$B" 3 || fail "$B is not in the kernel"
 sleep 4
 check "the 3s ban expired while the 60s one lives" status_lacks "$B"
 MISSING=$(count_log "event=table_missing")
-nft_sut delete table inet rustban
+nft_sut delete table inet rustsentinel
 if wait_for table_present 5; then pass "the background reconcile rebuilt the table without a new event"; else fail "the table was not rebuilt"; fi
 check "the rebuild logged the missing table" test "$(count_log "event=table_missing")" -gt "$MISSING"
 check "$A is back in the kernel set" test "$(elem_left s4_all "$A")" -gt 0
@@ -565,7 +565,7 @@ fi
 check "the ban is exactly one strike" status_has "$C" sshd all 1
 rb_stop
 sleep 0.3
-check "no __follow process outlives the daemon" test -z "$(pgrep -f 'rustban [_]_follow' || true)"
+check "no __follow process outlives the daemon" test -z "$(pgrep -f 'rustsentinel [_]_follow' || true)"
 check "no journalctl outlives the daemon" test -z "$(pgrep -f 'journalctl -f -n 0 -o [j]son' || true)"
 
 echo "== 10b. a reload applies a changed reconcile interval =="
@@ -579,7 +579,7 @@ T0=$(now_ms)
 sed 's/^reconcile_interval_secs = 30$/reconcile_interval_secs = 2/' "$WORK/interval.toml" >"$WORK/interval.new"
 mv "$WORK/interval.new" "$WORK/interval.toml"
 rb reload >"$WORK/reload.out" 2>&1 || fail "the interval reload was refused"
-nft_sut add element inet rustban s4_all { $FOREIGN }
+nft_sut add element inet rustsentinel s4_all { $FOREIGN }
 check "the injected element is in the kernel after the reload" test "$(elem_left s4_all "$FOREIGN")" != absent
 if wait_for "test \"\$(elem_left s4_all $FOREIGN)\" = absent" 8; then
     ELAPSED=$(( $(now_ms) - T0 ))
@@ -600,12 +600,12 @@ else
     fail "offline status failed on a damaged state file"
 fi
 check "the damaged state is reported as degraded" grep -q "state=degraded" <<<"$STATUS_OUT"
-check "the kernel view is still shown" grep -q "kernel=table inet rustban present" <<<"$STATUS_OUT"
+check "the kernel view is still shown" grep -q "kernel=table inet rustsentinel present" <<<"$STATUS_OUT"
 cp "$WORK/state-good.json" "$STATE_DIR/state.json"
 
 echo "== teardown =="
 rb_stop
 sshd_stop
-nft_sut list tables | grep -q 'table inet rustban' && nft_sut delete table inet rustban
+nft_sut list tables | grep -q 'table inet rustsentinel' && nft_sut delete table inet rustsentinel
 "$H" check-main || fail "main namespace changed"
 stage_done stage3

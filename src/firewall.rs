@@ -1,4 +1,4 @@
-//! The nftables side: one owned table `inet rustban`, its sets and chain, the atomic batches
+//! The nftables side: one owned table `inet rustsentinel`, its sets and chain, the atomic batches
 //! that move the kernel towards the desired state, and the read-back used to reconcile.
 //!
 //! Everything sent to nft is generated here from typed values: set names come from `Scope`,
@@ -20,7 +20,7 @@ use crate::matcher::{Cidr, Key};
 use crate::state::{nft_timeout, now_ms, Ms};
 
 pub const FAMILY: &str = "inet";
-pub const TABLE: &str = "rustban";
+pub const TABLE: &str = "rustsentinel";
 pub const CHAIN: &str = "prerouting";
 const ALLOW_V4: &str = "allow_v4";
 const ALLOW_V6: &str = "allow_v6";
@@ -501,7 +501,7 @@ pub fn converge_script(
     script
 }
 
-/// Reads `nft -j list table inet rustban` output. `now` anchors the remaining seconds nft
+/// Reads `nft -j list table inet rustsentinel` output. `now` anchors the remaining seconds nft
 /// reports to an absolute time.
 pub fn parse_table(json: &[u8], scopes: &[Scope], now: Ms) -> Result<TableView, FwError> {
     let value: Value = serde_json::from_slice(json)
@@ -511,7 +511,7 @@ pub fn parse_table(json: &[u8], scopes: &[Scope], now: Ms) -> Result<TableView, 
         .ok_or_else(|| FwError::Permanent("nft -j list table printed no table list".into()))?;
     let unreadable = |what: &str| {
         FwError::Permanent(format!(
-            "nft -j list table printed an element rustban cannot read ({what})"
+            "nft -j list table printed an element rustsentinel cannot read ({what})"
         ))
     };
     let mut view = TableView::default();
@@ -752,13 +752,13 @@ mod tests {
         assert_eq!(
             rules(&scopes),
             [
-                "add rule inet rustban prerouting iifname \"lo\" return",
-                "add rule inet rustban prerouting ip saddr @allow_v4 return",
-                "add rule inet rustban prerouting ip6 saddr @allow_v6 return",
-                "add rule inet rustban prerouting ip saddr @s4_all counter drop",
-                "add rule inet rustban prerouting ip6 saddr @s6_all counter drop",
-                "add rule inet rustban prerouting tcp dport { 80, 443 } ip saddr @s4_80_443 counter drop",
-                "add rule inet rustban prerouting tcp dport { 80, 443 } ip6 saddr @s6_80_443 counter drop",
+                "add rule inet rustsentinel prerouting iifname \"lo\" return",
+                "add rule inet rustsentinel prerouting ip saddr @allow_v4 return",
+                "add rule inet rustsentinel prerouting ip6 saddr @allow_v6 return",
+                "add rule inet rustsentinel prerouting ip saddr @s4_all counter drop",
+                "add rule inet rustsentinel prerouting ip6 saddr @s6_all counter drop",
+                "add rule inet rustsentinel prerouting tcp dport { 80, 443 } ip saddr @s4_80_443 counter drop",
+                "add rule inet rustsentinel prerouting tcp dport { 80, 443 } ip6 saddr @s6_80_443 counter drop",
             ]
         );
         for name in set_names(&scopes) {
@@ -811,7 +811,7 @@ mod tests {
         );
         assert_eq!(
             element_script("s4_all", &ops, NOW),
-            "delete element inet rustban s4_all { 10.0.0.2 }\nadd element inet rustban s4_all { 10.0.0.4 }\nadd element inet rustban s4_all { 10.0.0.5 timeout 90s }\ndelete element inet rustban s4_all { 10.0.0.6 }\nadd element inet rustban s4_all { 10.0.0.7 timeout 30s }"
+            "delete element inet rustsentinel s4_all { 10.0.0.2 }\nadd element inet rustsentinel s4_all { 10.0.0.4 }\nadd element inet rustsentinel s4_all { 10.0.0.5 timeout 90s }\ndelete element inet rustsentinel s4_all { 10.0.0.6 }\nadd element inet rustsentinel s4_all { 10.0.0.7 timeout 30s }"
         );
         assert_eq!(
             ElementOp {
@@ -860,8 +860,8 @@ mod tests {
         );
     }
 
-    /// Output of `nft -j list table inet rustban` from nftables 1.1.3.
-    const LISTED: &str = r#"{"nftables":[{"metainfo":{"version":"1.1.3","json_schema_version":1}},{"table":{"family":"inet","name":"rustban","handle":2}},{"chain":{"family":"inet","table":"rustban","name":"prerouting","handle":1,"type":"filter","hook":"prerouting","prio":-110,"policy":"accept"}},{"set":{"family":"inet","name":"allow_v4","table":"rustban","type":"ipv4_addr","handle":2,"flags":["interval"],"elem":["10.1.2.3",{"prefix":{"addr":"127.0.0.0","len":8}}]}},{"set":{"family":"inet","name":"allow_v6","table":"rustban","type":"ipv6_addr","handle":3,"flags":["interval"],"elem":["::1"]}},{"set":{"family":"inet","name":"s4_all","table":"rustban","type":"ipv4_addr","handle":4,"flags":["timeout"],"elem":[{"elem":{"val":"10.200.99.9","timeout":90,"expires":89}},"10.200.99.50"]}},{"set":{"family":"inet","name":"s6_all","table":"rustban","type":"ipv6_addr","handle":5,"flags":["interval","timeout"],"elem":[{"elem":{"val":{"prefix":{"addr":"fd00:200:99::","len":64}},"timeout":20,"expires":19}},{"prefix":{"addr":"2001:db8::","len":64}}]}},{"set":{"family":"inet","name":"s4_8080","table":"rustban","type":"ipv4_addr","handle":6,"flags":["timeout"]}},{"set":{"family":"inet","name":"s6_8080","table":"rustban","type":"ipv6_addr","handle":7,"flags":["interval","timeout"]}},{"rule":{"family":"inet","table":"rustban","chain":"prerouting","handle":7,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"return":null}]}},{"rule":{"family":"inet","table":"rustban","chain":"prerouting","handle":8,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@allow_v4"}},{"return":null}]}},{"rule":{"family":"inet","table":"rustban","chain":"prerouting","handle":9,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"@allow_v6"}},{"return":null}]}},{"rule":{"family":"inet","table":"rustban","chain":"prerouting","handle":10,"expr":[{"counter":{"packets":5,"bytes":300}},{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_all"}},{"drop":null}]}},{"rule":{"family":"inet","table":"rustban","chain":"prerouting","handle":11,"expr":[{"counter":{"packets":0,"bytes":0}},{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"@s6_all"}},{"drop":null}]}},{"rule":{"family":"inet","table":"rustban","chain":"prerouting","handle":12,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}},{"counter":{"packets":0,"bytes":0}},{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_8080"}},{"drop":null}]}},{"rule":{"family":"inet","table":"rustban","chain":"prerouting","handle":13,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}},{"counter":{"packets":0,"bytes":0}},{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"@s6_8080"}},{"drop":null}]}}]}"#;
+    /// Output of `nft -j list table inet rustsentinel` from nftables 1.1.3.
+    const LISTED: &str = r#"{"nftables":[{"metainfo":{"version":"1.1.3","json_schema_version":1}},{"table":{"family":"inet","name":"rustsentinel","handle":2}},{"chain":{"family":"inet","table":"rustsentinel","name":"prerouting","handle":1,"type":"filter","hook":"prerouting","prio":-110,"policy":"accept"}},{"set":{"family":"inet","name":"allow_v4","table":"rustsentinel","type":"ipv4_addr","handle":2,"flags":["interval"],"elem":["10.1.2.3",{"prefix":{"addr":"127.0.0.0","len":8}}]}},{"set":{"family":"inet","name":"allow_v6","table":"rustsentinel","type":"ipv6_addr","handle":3,"flags":["interval"],"elem":["::1"]}},{"set":{"family":"inet","name":"s4_all","table":"rustsentinel","type":"ipv4_addr","handle":4,"flags":["timeout"],"elem":[{"elem":{"val":"10.200.99.9","timeout":90,"expires":89}},"10.200.99.50"]}},{"set":{"family":"inet","name":"s6_all","table":"rustsentinel","type":"ipv6_addr","handle":5,"flags":["interval","timeout"],"elem":[{"elem":{"val":{"prefix":{"addr":"fd00:200:99::","len":64}},"timeout":20,"expires":19}},{"prefix":{"addr":"2001:db8::","len":64}}]}},{"set":{"family":"inet","name":"s4_8080","table":"rustsentinel","type":"ipv4_addr","handle":6,"flags":["timeout"]}},{"set":{"family":"inet","name":"s6_8080","table":"rustsentinel","type":"ipv6_addr","handle":7,"flags":["interval","timeout"]}},{"rule":{"family":"inet","table":"rustsentinel","chain":"prerouting","handle":7,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"return":null}]}},{"rule":{"family":"inet","table":"rustsentinel","chain":"prerouting","handle":8,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@allow_v4"}},{"return":null}]}},{"rule":{"family":"inet","table":"rustsentinel","chain":"prerouting","handle":9,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"@allow_v6"}},{"return":null}]}},{"rule":{"family":"inet","table":"rustsentinel","chain":"prerouting","handle":10,"expr":[{"counter":{"packets":5,"bytes":300}},{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_all"}},{"drop":null}]}},{"rule":{"family":"inet","table":"rustsentinel","chain":"prerouting","handle":11,"expr":[{"counter":{"packets":0,"bytes":0}},{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"@s6_all"}},{"drop":null}]}},{"rule":{"family":"inet","table":"rustsentinel","chain":"prerouting","handle":12,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}},{"counter":{"packets":0,"bytes":0}},{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_8080"}},{"drop":null}]}},{"rule":{"family":"inet","table":"rustsentinel","chain":"prerouting","handle":13,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}},{"counter":{"packets":0,"bytes":0}},{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"@s6_8080"}},{"drop":null}]}}]}"#;
 
     /// What the state wants, keyed by scope id: both address families of the `all` scope.
     fn desired() -> BTreeMap<&'static str, BTreeMap<Key, Expiry>> {
@@ -960,22 +960,21 @@ mod tests {
         damaged.sets.insert("s4_80_443".into(), SetView::default());
         let script = converge_script(&scopes, &damaged, &desired(), (&allow.0, &allow.1), NOW);
         let flush = script
-            .find("flush chain inet rustban prerouting\n")
+            .find("flush chain inet rustsentinel prerouting\n")
             .expect("the chain is flushed first");
         let del_chain = script
-            .find("delete chain inet rustban prerouting\n")
+            .find("delete chain inet rustsentinel prerouting\n")
             .expect("the wrong chain is replaced");
         let del_set = script
-            .find("delete set inet rustban s4_8080\n")
+            .find("delete set inet rustsentinel s4_8080\n")
             .expect("the wrong set is replaced");
         assert!(flush < del_chain && flush < del_set, "{script}");
-        assert!(
-            script.contains("add set inet rustban s4_8080 { type ipv4_addr; flags timeout; }\n")
-        );
-        assert!(script.contains("delete set inet rustban s4_80_443\n"));
-        assert!(script.contains("add chain inet rustban prerouting { type filter hook prerouting priority -110; policy accept; }\n"));
-        assert!(!script.contains("add element inet rustban s4_all"));
-        assert!(!script.contains("flush set inet rustban allow_v"));
+        assert!(script
+            .contains("add set inet rustsentinel s4_8080 { type ipv4_addr; flags timeout; }\n"));
+        assert!(script.contains("delete set inet rustsentinel s4_80_443\n"));
+        assert!(script.contains("add chain inet rustsentinel prerouting { type filter hook prerouting priority -110; policy accept; }\n"));
+        assert!(!script.contains("add element inet rustsentinel s4_all"));
+        assert!(!script.contains("flush set inet rustsentinel allow_v"));
     }
 
     #[test]
@@ -989,7 +988,7 @@ mod tests {
         let script = converge_script(&scopes, &view, &desired(), (&allow.0, &allow.1), NOW);
         let flush = script.find("flush chain").expect("flush first");
         let delete = script
-            .find("delete set inet rustban s4_8080\n")
+            .find("delete set inet rustsentinel s4_8080\n")
             .expect("the unused set is removed");
         assert!(flush < delete, "{script}");
         // A set the scopes still use, but with the wrong spec.
@@ -1006,7 +1005,7 @@ mod tests {
         let script = converge_script(&scopes, &view, &desired(), (&allow.0, &allow.1), NOW);
         let flush = script.find("flush chain").expect("flush first");
         let delete = script
-            .find("delete set inet rustban s4_8080\n")
+            .find("delete set inet rustsentinel s4_8080\n")
             .expect("the wrong set is replaced");
         assert!(flush < delete, "{script}");
     }
@@ -1034,12 +1033,14 @@ mod tests {
             (&allow.0, &allow.1),
             NOW,
         );
-        assert!(script.contains("add element inet rustban s4_80_443 { 198.51.100.7 timeout 30s }"));
-        assert!(script.contains("add element inet rustban s6_80_443 { 2001:db8:9::/64 }"));
-        assert!(script.contains("delete element inet rustban s4_all { 10.200.99.9 }"));
-        assert!(script.contains("delete element inet rustban s6_all { fd00:200:99::/64 }"));
+        assert!(
+            script.contains("add element inet rustsentinel s4_80_443 { 198.51.100.7 timeout 30s }")
+        );
+        assert!(script.contains("add element inet rustsentinel s6_80_443 { 2001:db8:9::/64 }"));
+        assert!(script.contains("delete element inet rustsentinel s4_all { 10.200.99.9 }"));
+        assert!(script.contains("delete element inet rustsentinel s6_all { fd00:200:99::/64 }"));
         // The scope id itself is never a set name, and an id that is no scope is ignored.
-        assert!(!script.contains(" rustban all ") && !script.contains("tcp:"));
+        assert!(!script.contains(" rustsentinel all ") && !script.contains("tcp:"));
         let (kernel, mut wanted) = (by_name(&scopes, &wanted), wanted.clone());
         let _unknown = wanted.insert("jail; drop", BTreeMap::new());
         assert!(differences(&kernel, &scopes, &wanted, NOW).is_empty());
@@ -1062,7 +1063,7 @@ mod tests {
         // The last ban of a scope was lifted: its element has to go, although nothing is wanted.
         assert_eq!(
             element_script_for(&kernel, &scopes, &BTreeMap::new(), NOW),
-            "delete element inet rustban s4_all { 10.0.0.1 }\n"
+            "delete element inet rustsentinel s4_all { 10.0.0.1 }\n"
         );
         assert_eq!(
             differences(&kernel, &scopes, &BTreeMap::new(), NOW),
@@ -1087,16 +1088,17 @@ mod tests {
         );
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines.len(), 19);
-        assert_eq!(lines[0], "add table inet rustban");
+        assert_eq!(lines[0], "add table inet rustsentinel");
         assert!(lines[1]
-            .starts_with("add set inet rustban allow_v4 { type ipv4_addr; flags interval; }"));
-        assert!(lines.contains(&"add chain inet rustban prerouting { type filter hook prerouting priority -110; policy accept; }"));
-        assert!(lines.contains(&"add element inet rustban allow_v4 { 127.0.0.0/8 }"));
-        assert!(lines.contains(&"add element inet rustban allow_v6 { ::1 }"));
-        assert!(lines.contains(&"add element inet rustban s4_all { 10.200.99.9 timeout 89s }"));
-        assert!(lines.contains(&"add element inet rustban s4_all { 10.200.99.50 }"));
-        assert!(lines.contains(&"add element inet rustban s6_all { fd00:200:99::/64 timeout 19s }"));
-        assert!(lines.contains(&"add element inet rustban s6_all { 2001:db8::/64 }"));
+            .starts_with("add set inet rustsentinel allow_v4 { type ipv4_addr; flags interval; }"));
+        assert!(lines.contains(&"add chain inet rustsentinel prerouting { type filter hook prerouting priority -110; policy accept; }"));
+        assert!(lines.contains(&"add element inet rustsentinel allow_v4 { 127.0.0.0/8 }"));
+        assert!(lines.contains(&"add element inet rustsentinel allow_v6 { ::1 }"));
+        assert!(lines.contains(&"add element inet rustsentinel s4_all { 10.200.99.9 timeout 89s }"));
+        assert!(lines.contains(&"add element inet rustsentinel s4_all { 10.200.99.50 }"));
+        assert!(lines
+            .contains(&"add element inet rustsentinel s6_all { fd00:200:99::/64 timeout 19s }"));
+        assert!(lines.contains(&"add element inet rustsentinel s6_all { 2001:db8::/64 }"));
     }
 
     #[test]
@@ -1111,7 +1113,7 @@ mod tests {
             (&["127.0.0.0/8".to_string(), "10.0.0.0/8".to_string()], &[]),
             NOW,
         );
-        assert_eq!(script, "flush set inet rustban allow_v4\nadd element inet rustban allow_v4 { 10.0.0.0/8, 127.0.0.0/8 }\nflush set inet rustban allow_v6\n");
+        assert_eq!(script, "flush set inet rustsentinel allow_v4\nadd element inet rustsentinel allow_v4 { 10.0.0.0/8, 127.0.0.0/8 }\nflush set inet rustsentinel allow_v6\n");
     }
 
     #[test]

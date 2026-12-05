@@ -94,7 +94,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = thread::Builder::new()
-            .name("rustban-control".into())
+            .name("rustsentinel-control".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     if stopped.load(Ordering::Relaxed) {
@@ -141,7 +141,7 @@ fn serve(stream: UnixStream, tx: &SyncSender<Msg>) {
         Ok(_) => match std::str::from_utf8(line.trim_ascii_end()) {
             Err(_) => Err("request is not UTF-8".to_string()),
             Ok(text) => Request::parse(text)
-                .ok_or_else(|| "unknown request; see rustban --help".to_string()),
+                .ok_or_else(|| "unknown request; see rustsentinel --help".to_string()),
         },
     };
     match outcome {

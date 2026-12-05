@@ -1,4 +1,4 @@
-# rustban
+# RustSentinel
 
 Brute-force protection for one Linux host: a single Rust binary that watches log files
 and the systemd journal, and bans offending addresses in nftables. It enforces at layer 3
@@ -37,7 +37,7 @@ cargo fmt --check
 cargo build --locked --release
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-stat -c%s target/release/rustban     # about 2.7 MiB, stripped
+stat -c%s target/release/rustsentinel     # about 2.7 MiB, stripped
 ```
 
 The repository's `tests/` scripts are the acceptance suite. They build three network
@@ -59,14 +59,14 @@ sudo tests/stage4_bench_chaos.sh
 ## Install
 
 On a Debian/Ubuntu x86_64 host, one command verifies the release, installs or upgrades the
-binary and unit, keeps an existing `/etc/rustban/config.toml` and `/var/lib/rustban`, and
+binary and unit, keeps an existing `/etc/rustsentinel/config.toml` and `/var/lib/rustsentinel`, and
 starts the service:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jasper-khan/RustSentinel/main/scripts/install.sh | sudo bash
 ```
 
-Review `/etc/rustban/config.toml` after the first run: the shipped example enables the
+Review `/etc/rustsentinel/config.toml` after the first run: the shipped example enables the
 `sshd` jail in enforce mode.
 
 The manual steps below install the same files from a release tarball, for when every file
@@ -75,9 +75,9 @@ should be inspected first.
 A release tarball contains the binary, the unit, the example configuration and the docs:
 
 ```
-rustban-<version>-x86_64-unknown-linux-gnu/
-  rustban
-  rustban.service
+rustsentinel-<version>-x86_64-unknown-linux-gnu/
+  rustsentinel
+  rustsentinel.service
   example.toml
   README.md
   CHANGELOG.md
@@ -87,33 +87,33 @@ Verify it first:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf rustban-<version>-x86_64-unknown-linux-gnu.tar.gz
-cd rustban-<version>-x86_64-unknown-linux-gnu
-./rustban --version
+tar xzf rustsentinel-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd rustsentinel-<version>-x86_64-unknown-linux-gnu
+./rustsentinel --version
 ```
 
 Then create the service account and install the files:
 
 ```sh
-useradd --system --no-create-home --shell /usr/sbin/nologin rustban
-install -D -m 0755 rustban /usr/local/sbin/rustban
-install -D -m 0644 rustban.service /etc/systemd/system/rustban.service
-install -d -m 0755 /etc/rustban
-install -m 0644 example.toml /etc/rustban/config.toml
+useradd --system --no-create-home --shell /usr/sbin/nologin rustsentinel
+install -D -m 0755 rustsentinel /usr/local/sbin/rustsentinel
+install -D -m 0644 rustsentinel.service /etc/systemd/system/rustsentinel.service
+install -d -m 0755 /etc/rustsentinel
+install -m 0644 example.toml /etc/rustsentinel/config.toml
 ```
 
-From a source checkout the same steps use `target/release/rustban`, `deploy/rustban.service`
+From a source checkout the same steps use `target/release/rustsentinel`, `deploy/rustsentinel.service`
 and `configs/example.toml`.
 
-The unit lets systemd create and own the writable paths: `/var/lib/rustban` (state,
-`0700`) and `/run/rustban` (control socket, `0750`). It runs as `rustban` with only
+The unit lets systemd create and own the writable paths: `/var/lib/rustsentinel` (state,
+`0700`) and `/run/rustsentinel` (control socket, `0750`). It runs as `rustsentinel` with only
 `CAP_NET_ADMIN`, `NoNewPrivileges=yes`, no address family except `AF_NETLINK` and
 `AF_UNIX`, and a read-only filesystem except those two directories.
 
-Edit `/etc/rustban/config.toml`, then validate it before starting:
+Edit `/etc/rustsentinel/config.toml`, then validate it before starting:
 
 ```sh
-rustban check -c /etc/rustban/config.toml
+rustsentinel check -c /etc/rustsentinel/config.toml
 ```
 
 `check` prints every jail with its source, mode, ports, window and threshold, and fails if an
@@ -123,19 +123,19 @@ Start and inspect:
 
 ```sh
 systemctl daemon-reload
-systemctl enable --now rustban
-systemctl status rustban
-journalctl -u rustban -f
-rustban status
+systemctl enable --now rustsentinel
+systemctl status rustsentinel
+journalctl -u rustsentinel -f
+rustsentinel status
 ```
 
 The daemon writes one audit line per event to stderr (which systemd sends to the journal):
 
 ```
-2026-12-05T03:00:00.123Z rustban[1234] info event=ban jail=sshd ip=203.0.113.9 score=5 strikes=1 duration=10m00s until=2026-12-05T03:10:00.123Z
+2026-12-05T03:00:00.123Z rustsentinel[1234] info event=ban jail=sshd ip=203.0.113.9 score=5 strikes=1 duration=10m00s until=2026-12-05T03:10:00.123Z
 ```
 
-The control socket lives at `/run/rustban/control.sock`; the CLI finds it by default. Only
+The control socket lives at `/run/rustsentinel/control.sock`; the CLI finds it by default. Only
 members of the service group (and root) can use it.
 
 ## Configuration
@@ -157,7 +157,7 @@ Top level:
 | `ipv6_prefix` | `64` | an IPv6 address bans as its /`N` |
 
 Loopback is always allowed and cannot be removed. An address with unspecified, loopback,
-multicast or broadcast semantics is refused even through `rustban ban`.
+multicast or broadcast semantics is refused even through `rustsentinel ban`.
 
 Each `[jail.<name>]`:
 
@@ -189,7 +189,7 @@ The presets read:
   Caddy is behind a trusted proxy that sets it.
 - `custom`: named byte regexes over the line.
 
-`rustban test -c FILE --jail NAME SAMPLE` replays a sample through the same matcher and
+`rustsentinel test -c FILE --jail NAME SAMPLE` replays a sample through the same matcher and
 scorer: it needs no root and never touches nft. If a line has no timestamp the preset can
 read, the output says the time-based result is unverified and spaces those lines one second
 apart. Use it to check a new log format or a weight change before enabling a jail.
@@ -234,14 +234,14 @@ even if its beginning or end looks like a valid record.
 ## Operations
 
 ```sh
-rustban status                 # active bans, scope, strikes, remaining; state vs kernel differences
-rustban ban 203.0.113.9 1h     # manual ban; `permanent` instead of a duration
-rustban unban 203.0.113.9      # every source of that address
-rustban unban 203.0.113.9 --jail sshd
-rustban reload                 # synchronous, validated; non-zero on error
-kill -HUP "$(systemctl show -p MainPID --value rustban)"   # the same, audited
-rustban test -c CFG --jail NAME SAMPLE
-rustban check -c CFG
+rustsentinel status                 # active bans, scope, strikes, remaining; state vs kernel differences
+rustsentinel ban 203.0.113.9 1h     # manual ban; `permanent` instead of a duration
+rustsentinel unban 203.0.113.9      # every source of that address
+rustsentinel unban 203.0.113.9 --jail sshd
+rustsentinel reload                 # synchronous, validated; non-zero on error
+kill -HUP "$(systemctl show -p MainPID --value rustsentinel)"   # the same, audited
+rustsentinel test -c CFG --jail NAME SAMPLE
+rustsentinel check -c CFG
 ```
 
 The daemon holds the writer lock. If it is stopped, `ban`/`unban` take the lock, update the
@@ -359,27 +359,27 @@ ignore_ips = ["fd00::/8"]
 Manual operations while the daemon runs or while it is stopped:
 
 ```sh
-rustban ban 198.51.100.7 1h
-rustban ban 198.51.100.7 permanent
-rustban status
-rustban unban 198.51.100.7
+rustsentinel ban 198.51.100.7 1h
+rustsentinel ban 198.51.100.7 permanent
+rustsentinel status
+rustsentinel unban 198.51.100.7
 ```
 
 ## Upgrade and rollback
 
 The package ships only the binary, the unit, the example configuration and the docs. An
-upgrade therefore never touches `/etc/rustban/config.toml` or `/var/lib/rustban`:
+upgrade therefore never touches `/etc/rustsentinel/config.toml` or `/var/lib/rustsentinel`:
 
 ```sh
-systemctl stop rustban
-cp /etc/rustban/config.toml /var/lib/rustban/config.toml.bak
-cp /var/lib/rustban/state.json /var/lib/rustban/state.json.bak
-tar xzf rustban-<new-version>-x86_64-unknown-linux-gnu.tar.gz
-install -m 0755 rustban-<new-version>-x86_64-unknown-linux-gnu/rustban /usr/local/sbin/rustban
-install -m 0644 rustban-<new-version>-x86_64-unknown-linux-gnu/rustban.service /etc/systemd/system/rustban.service
+systemctl stop rustsentinel
+cp /etc/rustsentinel/config.toml /var/lib/rustsentinel/config.toml.bak
+cp /var/lib/rustsentinel/state.json /var/lib/rustsentinel/state.json.bak
+tar xzf rustsentinel-<new-version>-x86_64-unknown-linux-gnu.tar.gz
+install -m 0755 rustsentinel-<new-version>-x86_64-unknown-linux-gnu/rustsentinel /usr/local/sbin/rustsentinel
+install -m 0644 rustsentinel-<new-version>-x86_64-unknown-linux-gnu/rustsentinel.service /etc/systemd/system/rustsentinel.service
 systemctl daemon-reload
-rustban check -c /etc/rustban/config.toml
-systemctl start rustban
+rustsentinel check -c /etc/rustsentinel/config.toml
+systemctl start rustsentinel
 ```
 
 Bans are restored from the state: a timed ban keeps its original end and a permanent ban
@@ -397,10 +397,10 @@ journal. Check `journalctl -u sshd -n 1` as the service user, and give it
 `event=source` problems; a journal source that keeps dying is retried with a 1s→30s
 back-off.
 
-**`rustban status` says the socket cannot be reached.** The daemon is down or still
+**`rustsentinel status` says the socket cannot be reached.** The daemon is down or still
 starting, or the caller is neither root nor in the service group. The socket is
-`/run/rustban/control.sock`, mode `0660`. Check `systemctl status rustban` and
-`journalctl -u rustban`.
+`/run/rustsentinel/control.sock`, mode `0660`. Check `systemctl status rustsentinel` and
+`journalctl -u rustsentinel`.
 
 **Web jail only reports.** That is the default. `mode = "enforce"` is a deliberate
 decision about what the address field means; see the proxy section above.
@@ -415,9 +415,9 @@ the kernel is left alone. Stop the service, keep a copy of the damaged file for 
 and restore a backup, or start from an empty state:
 
 ```sh
-systemctl stop rustban
-mv /var/lib/rustban/state.json /var/lib/rustban/state.json.damaged
-systemctl start rustban
+systemctl stop rustsentinel
+mv /var/lib/rustsentinel/state.json /var/lib/rustsentinel/state.json.damaged
+systemctl start rustsentinel
 ```
 
 With an empty state the kernel table is treated as leftovers and removed; re-create the
@@ -428,10 +428,10 @@ half-written one.
 **Uninstall / stop for good.**
 
 ```sh
-systemctl disable --now rustban
-nft delete table inet rustban      # stop drops; the state file stays for reference
-rm /etc/systemd/system/rustban.service /usr/local/sbin/rustban
-# keep or delete /etc/rustban and /var/lib/rustban yourself
+systemctl disable --now rustsentinel
+nft delete table inet rustsentinel      # stop drops; the state file stays for reference
+rm /etc/systemd/system/rustsentinel.service /usr/local/sbin/rustsentinel
+# keep or delete /etc/rustsentinel and /var/lib/rustsentinel yourself
 ```
 
 Stopping the service leaves the table and its bans in the kernel. Delete the table to lift

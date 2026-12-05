@@ -1,5 +1,5 @@
 //! Turns log lines into weighted hits: the presets' regexes and Caddy's JSON, the address
-//! rules (what may be banned, IPv6 prefix folding) and the sample times `rustban test` needs.
+//! rules (what may be banned, IPv6 prefix folding) and the sample times `rustsentinel test` needs.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -176,7 +176,7 @@ pub struct Hit {
 }
 
 /// `Malformed` means the line should have carried an address but does not have the preset's
-/// shape, which points at a log format rustban was not configured for.
+/// shape, which points at a log format rustsentinel was not configured for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scan {
     Hit(Hit),

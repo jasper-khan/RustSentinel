@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 0 probe: verify, inside ns_sut, every nftables semantic rustban relies on, then
+# Stage 0 probe: verify, inside ns_sut, every nftables semantic rustsentinel relies on, then
 # remove everything it created. Exits non-zero if any expectation fails on this platform.
 #
 # usage: sudo tests/check_env.sh
@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 H=tests/netns_harness.sh
 eval "$($H env)"
 N=("$H" sut nft)
-TBL=rustban_probe
+TBL=rustsentinel_probe
 fail=0
 bad() { echo "FAIL: $*"; fail=1; }
 ok() { echo "PASS: $*"; }
@@ -39,7 +39,7 @@ trap cleanup EXIT
 
 ns_list() { ip netns list | awk '{print $1}'; }
 ns_list | grep -qx "$SUT" || "$H" up
-[ -f "$RUSTBAN_WORK/baseline/main-nft.txt" ] || "$H" baseline
+[ -f "$RUSTSENTINEL_WORK/baseline/main-nft.txt" ] || "$H" baseline
 
 echo "== creating probe table at prerouting -110 =="
 "${N[@]}" -f - <<EOF
@@ -110,8 +110,8 @@ t=$(element_timeout s4 "$ATK4")
 if [ "$t" = 60 ]; then ok "other element untouched (timeout $t)"; else bad "other element changed ('$t')"; fi
 
 echo "== drop ahead of DNAT ($SUT4:8080 -> $DST4:80) =="
-"$H" dst setsid nohup python3 -m http.server "$DST_WEB_PORT" --bind 0.0.0.0 >"$RUSTBAN_WORK/check_env_dst.log" 2>&1 </dev/null &
-"$H" sut setsid nohup python3 -m http.server "$SUT_OTHER_PORT" --bind 0.0.0.0 >"$RUSTBAN_WORK/check_env_sut.log" 2>&1 </dev/null &
+"$H" dst setsid nohup python3 -m http.server "$DST_WEB_PORT" --bind 0.0.0.0 >"$RUSTSENTINEL_WORK/check_env_dst.log" 2>&1 </dev/null &
+"$H" sut setsid nohup python3 -m http.server "$SUT_OTHER_PORT" --bind 0.0.0.0 >"$RUSTSENTINEL_WORK/check_env_sut.log" 2>&1 </dev/null &
 for _ in $(seq 30); do
     if [ "$(web "$SUT_PUB_PORT")" = 200 ] && [ "$(web "$SUT_OTHER_PORT")" = 200 ]; then break; fi
     sleep 0.2
@@ -131,7 +131,7 @@ if [ "$c" = 200 ]; then ok "published port reachable again after removal (http $
 
 echo "== error shapes =="
 expect_ok "nft -j list table of an existing table" "${N[@]}" -j list table inet "$TBL"
-expect_fail "nft -j list table of a missing table" "${N[@]}" -j list table inet rustban_nope
+expect_fail "nft -j list table of a missing table" "${N[@]}" -j list table inet rustsentinel_nope
 expect_ok "nft -j list tables always works" "${N[@]}" -j list tables
 
 echo "== cleanup =="

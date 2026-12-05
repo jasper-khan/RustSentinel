@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Install or upgrade rustban from the GitHub release, then run the systemd service.
+# Install or upgrade rustsentinel from the GitHub release, then run the systemd service.
 #
 # usage: curl -fsSL https://raw.githubusercontent.com/jasper-khan/RustSentinel/main/scripts/install.sh | sudo bash
 #
-# The existing /etc/rustban/config.toml and /var/lib/rustban are never overwritten:
+# The existing /etc/rustsentinel/config.toml and /var/lib/rustsentinel are never overwritten:
 # a second run upgrades the binary and unit and keeps the site's configuration and bans.
 set -euo pipefail
 
 REPO="jasper-khan/RustSentinel"
 VERSION="1.0.0"
 TARGET="x86_64-unknown-linux-gnu"
-NAME="rustban-$VERSION-$TARGET"
+NAME="rustsentinel-$VERSION-$TARGET"
 BASE="https://github.com/$REPO/releases/download/v$VERSION"
-BIN="/usr/local/sbin/rustban"
-UNIT="/etc/systemd/system/rustban.service"
-CONFIG_DIR="/etc/rustban"
-DOC_DIR="/usr/local/share/doc/rustban"
+BIN="/usr/local/sbin/rustsentinel"
+UNIT="/etc/systemd/system/rustsentinel.service"
+CONFIG_DIR="/etc/rustsentinel"
+DOC_DIR="/usr/local/share/doc/rustsentinel"
 
 die() { echo "install: $*" >&2; exit 1; }
 
@@ -44,7 +44,7 @@ fi
 work=$(mktemp -d)
 trap 'rm -f "$work/$NAME.tar.gz" "$work/SHA256SUMS"; rmdir "$work" 2>/dev/null || true' EXIT
 
-echo "== download rustban $VERSION =="
+echo "== download rustsentinel $VERSION =="
 fetch "$BASE/SHA256SUMS" "$work/SHA256SUMS"
 fetch "$BASE/$NAME.tar.gz" "$work/$NAME.tar.gz"
 expected=$(awk -v f="$NAME.tar.gz" '$2 == f { print $1 }' "$work/SHA256SUMS")
@@ -54,12 +54,12 @@ actual=$(sha256sum "$work/$NAME.tar.gz" | awk '{ print $1 }')
 echo "sha256 $actual"
 tar xzf "$work/$NAME.tar.gz" -C "$work"
 pkg="$work/$NAME"
-[ -x "$pkg/rustban" ] || die "the archive does not contain the binary"
-"$pkg/rustban" --version | grep -qx "rustban $VERSION" || die "unexpected binary version"
+[ -x "$pkg/rustsentinel" ] || die "the archive does not contain the binary"
+"$pkg/rustsentinel" --version | grep -qx "rustsentinel $VERSION" || die "unexpected binary version"
 
 if [ -f "$CONFIG_DIR/config.toml" ]; then
     # Validate the site's configuration with the new binary before stopping anything.
-    "$pkg/rustban" check -c "$CONFIG_DIR/config.toml" >/dev/null ||
+    "$pkg/rustsentinel" check -c "$CONFIG_DIR/config.toml" >/dev/null ||
         die "the existing $CONFIG_DIR/config.toml does not pass check; nothing was changed"
 else
     install -d -m 0755 "$CONFIG_DIR"
@@ -68,18 +68,18 @@ else
 fi
 install -m 0644 "$pkg/example.toml" "$CONFIG_DIR/example.toml"
 
-if ! id rustban >/dev/null 2>&1; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin rustban
+if ! id rustsentinel >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin rustsentinel
 fi
 
 install -d -m 0755 "$DOC_DIR"
 install -m 0644 "$pkg/README.md" "$pkg/CHANGELOG.md" "$pkg/example.toml" "$DOC_DIR/"
 
-systemctl stop rustban 2>/dev/null || true
-install -D -m 0755 "$pkg/rustban" "$BIN"
-install -D -m 0644 "$pkg/rustban.service" "$UNIT"
+systemctl stop rustsentinel 2>/dev/null || true
+install -D -m 0755 "$pkg/rustsentinel" "$BIN"
+install -D -m 0644 "$pkg/rustsentinel.service" "$UNIT"
 systemctl daemon-reload
-systemctl enable --now rustban
+systemctl enable --now rustsentinel
 
 # Wait for the control socket: systemd reports "active" before the daemon has built
 # the kernel table and opened the socket.
@@ -87,9 +87,9 @@ for _ in $(seq 1 50); do
     "$BIN" status 2>/dev/null | grep -q '^daemon=running' && break
     sleep 0.2
 done
-if ! systemctl is-active --quiet rustban || ! "$BIN" status 2>/dev/null | grep -q '^daemon=running'; then
-    journalctl -u rustban -n 30 --no-pager || true
-    die "rustban did not stay running"
+if ! systemctl is-active --quiet rustsentinel || ! "$BIN" status 2>/dev/null | grep -q '^daemon=running'; then
+    journalctl -u rustsentinel -n 30 --no-pager || true
+    die "rustsentinel did not stay running"
 fi
 
 if ! systemctl list-unit-files ssh.service --no-legend 2>/dev/null | grep -q .; then
@@ -98,7 +98,7 @@ fi
 
 "$BIN" status || true
 echo
-echo "rustban $VERSION is installed and running."
+echo "rustsentinel $VERSION is installed and running."
 echo "  config: $CONFIG_DIR/config.toml"
 echo "  status: $BIN status"
-echo "  logs:   journalctl -u rustban -f"
+echo "  logs:   journalctl -u rustsentinel -f"
