@@ -354,8 +354,11 @@ impl Follow {
         }
     }
 
-    fn tick(&mut self, ctx: &mut Ctx) -> io::Result<()> {
+    fn tick(&mut self, ctx: &mut Ctx, stop: &AtomicBool) -> io::Result<()> {
         for _ in 0..8 {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if self.reader.is_none() && !self.open(ctx)? {
                 return Ok(());
             }
@@ -376,6 +379,10 @@ impl Follow {
             }
             let mut read = 0;
             loop {
+                // A writer can keep appending forever: a stop request must not wait for EOF.
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 match self.reader.as_mut().unwrap().read_line() {
                     Ok(Piece::Line(line)) => ctx.scan_one(line),
                     Ok(Piece::Eof) => break,
@@ -432,10 +439,13 @@ impl Follow {
 
 fn file_loop(mut ctx: Ctx, mut follow: Follow, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
-        if let Err(e) = follow.tick(&mut ctx) {
+        if let Err(e) = follow.tick(&mut ctx, &stop) {
             let text = format!("cannot read {}: {e}", follow.path.display());
             follow.note(Some(text), &mut ctx);
             follow.close();
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
         }
         follow.wait();
     }

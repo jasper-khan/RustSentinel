@@ -105,7 +105,7 @@ wait_service() {
 trap 'sshd_stop; [ -n "${NGINX_PID:-}" ] && kill "$NGINX_PID" 2>/dev/null' EXIT
 
 echo "== 0. clean the host, rebuild the test topology =="
-if [ -e "$UNIT" ]; then
+if [ -e "$UNIT" ] && [ -e "$DRILL_MARKER" ]; then
     # The guard must refuse resources it has no marker for: hide the marker, ask again.
     mv "$DRILL_MARKER" "$RUSTBAN_WORK/drill-marker.saved"
     if ( drill_guard ) >/dev/null 2>&1; then

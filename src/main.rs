@@ -16,7 +16,7 @@ mod tracker;
 use std::collections::BTreeMap;
 use std::fmt::{Display, Write as _};
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{ErrorKind, Read};
 use std::net::IpAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -330,11 +330,11 @@ fn dry_run(opts: &Opts, jail: &str, file: &Path) -> ExitCode {
             opts.config.display()
         ));
     };
-    let sample: Box<dyn BufRead> = if file == Path::new("-") {
-        Box::new(BufReader::new(std::io::stdin()))
+    let sample: Box<dyn Read> = if file == Path::new("-") {
+        Box::new(std::io::stdin())
     } else {
         match File::open(file) {
-            Ok(file) => Box::new(BufReader::new(file)),
+            Ok(file) => Box::new(file),
             Err(e) => return fail(format!("cannot read {}: {e}", file.display())),
         }
     };
@@ -346,21 +346,21 @@ fn dry_run(opts: &Opts, jail: &str, file: &Path) -> ExitCode {
         Vec::new(),
     );
     let mut clock = 0;
-    for line in sample
-        .split(b'\n')
-        .map_while(Result::ok)
-        // The follower drops an over-limit line whole; a sample must score the same
-        // bytes the same way.
-        .filter(|line| !line.is_empty() && line.len() <= ingest::MAX_LINE)
-    {
+    // The live follower's reader: an over-limit line is discarded whole without being
+    // buffered, so a sample is scored with the same bytes and the same limit as a log.
+    let mut sample = ingest::LineReader::new(sample);
+    while let Ok(ingest::Piece::Line(line)) = sample.read_line() {
+        if line.is_empty() {
+            continue;
+        }
         lines += 1;
-        let at = jail.matcher.sample_time(&line).unwrap_or_else(|| {
+        let at = jail.matcher.sample_time(line).unwrap_or_else(|| {
             undated += 1;
             clock += state::SECOND;
             clock
         });
         clock = at;
-        match jail.matcher.scan(&line) {
+        match jail.matcher.scan(line) {
             Scan::Hit(hit) => {
                 hits += 1;
                 if cfg.is_ignored(hit.ip) {
