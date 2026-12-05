@@ -754,6 +754,13 @@ impl Engine {
     /// Notes a change of the state: the first goes out at once, a burst leaves together.
     fn changed(&mut self) {
         self.persisted = false;
+        // A new ban may end before the sweep last scheduled; wake for the nearest end.
+        if let Some(at) = self.state.next_expiry() {
+            let due = Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()).max(1));
+            if self.expiry_due.is_none_or(|scheduled| due < scheduled) {
+                self.expiry_due = Some(due);
+            }
+        }
         if self.flush_due.is_none() {
             self.flush_due = Some(match self.last_commit {
                 Some(last) if last.elapsed() < MICRO_BATCH => last + MICRO_BATCH,

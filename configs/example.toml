@@ -1,0 +1,137 @@
+# rustban example configuration.
+#
+# Copy it to /etc/rustban/config.toml, edit the log paths, then run
+#   rustban check -c /etc/rustban/config.toml
+# Every enabled file source must be readable by the jail's process. `rustban check` says so
+# before the service starts. Disabled jails are ignored: enable only what is installed.
+
+# How often the daemon compares the kernel with the state (seconds). A deleted table, a
+# deleted chain or a missing set is rebuilt within this interval; bans themselves are
+# applied immediately, never on this timer.
+reconcile_interval_secs = 60
+
+# Never banned, in the configuration and as a kernel allow rule. Loopback is always
+# included and cannot be removed.
+ignore_ips = ["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"]
+
+# Active bans kept at once. When the ceiling is reached, the ban closest to its end makes
+# room; permanent bans are never dropped.
+max_bans = 10000
+
+[jail.sshd]
+enabled = true
+preset = "sshd"
+# The journal unit whose Failed password lines count. Use the unit that ends the session:
+# ssh.service on Debian, sshd.service on RHEL, ssh@.service on socket-activated systems.
+journal = "ssh.service"
+mode = "enforce"
+scope = "all"
+window = "10m"
+threshold = 5
+ban_time = "10m"
+# The n-th ban of the same address lasts ban_time * factor, up to ban_time_max.
+ban_time_factor = 2.0
+ban_time_max = "7d"
+
+# A file source works too; the preset reads the syslog-style lines of auth.log:
+#   Dec  5 03:00:00 host sshd-session[1]: Failed password for invalid user x from 203.0.113.9 port 1 ssh2
+# [jail.sshd_file]
+# enabled = true
+# preset = "sshd"
+# log = "/var/log/auth.log"
+# scope = "all"
+# window = "10m"
+# threshold = 5
+# ban_time = "10m"
+
+# Nginx access log. The expected format is the combined log plus a trailing
+# "$http_x_forwarded_for" (the log_format below). 401 and 403 count once by default, an
+# ordinary 404 counts nothing; a request whose path contains ".env" or ".git" scores 20.
+#
+# Sample that hits:    203.0.113.9 - - [05/Dec/2026:03:00:00 +0000] "GET /admin HTTP/1.1" 401 12 "-" "curl/8" "-"
+# Sample that misses:  203.0.113.9 - - [05/Dec/2026:03:00:00 +0000] "GET /index.html HTTP/1.1" 200 12 "-" "curl/8" "-"
+#
+# log_format combined_xff '$remote_addr - $remote_user [$time_local] "$request" $status '
+#                        '$body_bytes_sent "$http_referer" "$http_user_agent" "$http_x_forwarded_for"';
+[jail.nginx_bad_requests]
+enabled = false
+preset = "nginx_access"
+log = "/var/log/nginx/access.log"
+# Web presets report only until you confirm what the address field means. Set enforce when
+# the peer is the client itself.
+mode = "report_only"
+# Ban the public port, not the container's internal one: rustban sees packets before DNAT.
+ports = [80, 443]
+window = "1m"
+threshold = 10
+ban_time = "10m"
+# address = "remote_ip"                  # the peer of the connection (default)
+# address = "client_ip"                  # the first X-Forwarded-For hop
+# status_weight = { 401 = 2, 403 = 2 }   # status 404 stays off unless listed
+# path_weight = { ".env" = 20, ".git" = 20 }
+
+# Nginx rate limiting. Every "limiting requests ... client: ADDR" line in the error log
+# counts once.
+#
+# Sample: 2026/12/05 03:00:00 [error] 1#0: *1 limiting requests, excess: 5.000 by zone "one", client: 203.0.113.9, server: _, request: "GET / HTTP/1.1", host: "example"
+[jail.nginx_flood]
+enabled = false
+preset = "nginx_limit_req"
+log = "/var/log/nginx/error.log"
+mode = "report_only"
+ports = [80, 443]
+window = "1m"
+threshold = 30
+ban_time = "10m"
+
+# Caddy JSON access log (log { output file ... format json }). The address is
+# request.remote_ip by default, or request.client_ip when Caddy trusts the proxy in front
+# (trusted_proxies) and overwrote it.
+#
+# Sample that hits:    {"ts":1796428800.0,"status":401,"request":{"remote_ip":"203.0.113.9","uri":"/admin","host":"example"}}
+# Sample that misses:  {"ts":1796428800.0,"status":200,"request":{"remote_ip":"203.0.113.9","uri":"/","host":"example"}}
+[jail.caddy_bad_requests]
+enabled = false
+preset = "caddy"
+log = "/var/log/caddy/access.log"
+mode = "report_only"
+ports = [80, 443]
+window = "1m"
+threshold = 10
+ban_time = "10m"
+# address = "client_ip"
+# hosts = ["example.com"]                # other sites in the same log are ignored
+
+# Anything else: named rules, each with a required (?P<ip>...) capture, an optional weight
+# (1 by default) and the jail's shared window/threshold.
+#
+# Sample: 2026/12/05 03:00:00 203.0.113.9 login failed for user admin
+[jail.app_auth]
+enabled = false
+preset = "custom"
+log = "/var/log/myapp/auth.log"
+mode = "report_only"
+ports = [8443]
+window = "5m"
+threshold = 5
+ban_time = "30m"
+
+[[jail.app_auth.rules]]
+pattern = '(?P<ip>[0-9A-Fa-f:.]+) login failed'
+weight = 1
+
+# Behind a reverse proxy, a load balancer or a CDN, read the address field the proxy wrote,
+# never the peer: the peer is the proxy, and banning it locks out every client behind it.
+# The proxy must overwrite X-Forwarded-For (nginx: real_ip / proxy_set_header; Caddy:
+# trusted_proxies); otherwise a client chooses the address that gets banned. A CDN edge
+# often hides the client from the origin entirely; no log on the origin names it.
+# [jail.web_behind_proxy]
+# enabled = true
+# preset = "nginx_access"
+# log = "/var/log/nginx/access.log"
+# address = "client_ip"
+# mode = "report_only"
+# ports = [443]
+# window = "1m"
+# threshold = 10
+# ban_time = "1h"
