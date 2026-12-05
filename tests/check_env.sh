@@ -56,7 +56,7 @@ table inet $TBL {
         ip6 saddr @allow_v6 return
         counter ip saddr @s4 drop
         counter ip6 saddr @s6 drop
-        tcp dport { 8080 } counter ip saddr @s4_8080 drop
+        tcp dport { 8080 } ip saddr @s4_8080 counter drop
     }
 }
 EOF

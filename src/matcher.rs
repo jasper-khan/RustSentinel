@@ -1,0 +1,875 @@
+//! Turns log lines into weighted hits: the presets' regexes and Caddy's JSON, the address
+//! rules (what may be banned, IPv6 prefix folding) and the sample times `rustban test` needs.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+use std::sync::LazyLock;
+
+use regex::bytes::{Regex, RegexBuilder};
+use serde_json::Value;
+
+use crate::config::{Address, CustomRule, WebOpts};
+use crate::state::{civil_from_days, days_from_civil, now_ms, Ms, DAY, SECOND};
+
+/// A bannable identity: one IPv4 address, or the IPv6 prefix an address lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Key {
+    V4(Ipv4Addr),
+    V6 { net: Ipv6Addr, len: u8 },
+}
+
+impl Key {
+    pub fn text(self) -> String {
+        match self {
+            Self::V4(addr) => addr.to_string(),
+            Self::V6 { net, len } => format!("{net}/{len}"),
+        }
+    }
+
+    /// `a.b.c.d`, `x::/64`: the inverse of `text`.
+    pub fn parse(text: &str) -> Option<Key> {
+        let (addr, len) = match text.split_once('/') {
+            None => (text, None),
+            Some((addr, len)) => (addr, Some(len.parse::<u8>().ok()?)),
+        };
+        match (IpAddr::from_str(addr).ok()?, len) {
+            (IpAddr::V4(addr), None) => Some(Key::V4(addr)),
+            (IpAddr::V6(addr), Some(len)) if len > 0 && mask(addr, len) == addr => {
+                Some(Key::V6 { net: addr, len })
+            }
+            _ => None,
+        }
+    }
+
+    /// The identity an address bans as, or `None` when it must never be banned: unspecified,
+    /// loopback, multicast and broadcast addresses.
+    pub fn fold(ip: IpAddr, v6_prefix: u8) -> Option<Key> {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            IpAddr::V4(_) => ip,
+        };
+        let forbidden = match ip {
+            IpAddr::V4(a) => {
+                a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast()
+            }
+            IpAddr::V6(a) => a.is_unspecified() || a.is_loopback() || a.is_multicast(),
+        };
+        (!forbidden).then(|| match ip {
+            IpAddr::V4(addr) => Key::V4(addr),
+            IpAddr::V6(addr) => Key::V6 {
+                net: mask(addr, v6_prefix),
+                len: v6_prefix,
+            },
+        })
+    }
+}
+
+fn mask(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
+    let mut octets = addr.octets();
+    for (i, byte) in octets.iter_mut().enumerate() {
+        let keep = usize::from(len).saturating_sub(i * 8).min(8);
+        *byte &= u8::try_from(0xff_u16 << (8 - keep)).unwrap_or(0);
+    }
+    Ipv6Addr::from(octets)
+}
+
+fn mask4(len: u8) -> u32 {
+    if len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(len))
+    }
+}
+
+/// An address or a network of the whitelist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    pub addr: IpAddr,
+    pub len: u8,
+}
+
+impl Cidr {
+    /// `a.b.c.d`, `x::`, `a.b.c.d/n` or `x::/n`; a network must have zero host bits.
+    pub fn parse(text: &str) -> Option<Cidr> {
+        let (addr, len) = match text.split_once('/') {
+            None => (IpAddr::from_str(text).ok()?, None),
+            Some((addr, len)) => (IpAddr::from_str(addr).ok()?, Some(len.parse::<u8>().ok()?)),
+        };
+        let cidr = Cidr {
+            addr,
+            len: len.unwrap_or(Cidr::width(addr)),
+        };
+        (cidr.len <= Cidr::width(addr) && cidr.network() == addr).then_some(cidr)
+    }
+
+    fn width(addr: IpAddr) -> u8 {
+        match addr {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        }
+    }
+
+    fn network(self) -> IpAddr {
+        match self.addr {
+            IpAddr::V4(addr) => IpAddr::V4(Ipv4Addr::from(u32::from(addr) & mask4(self.len))),
+            IpAddr::V6(addr) => IpAddr::V6(mask(addr, self.len)),
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self.len < Cidr::width(self.addr) {
+            true => format!("{}/{}", self.addr, self.len),
+            false => self.addr.to_string(),
+        }
+    }
+
+    pub fn contains(self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => {
+                self.network()
+                    == Cidr {
+                        addr: ip,
+                        len: self.len,
+                    }
+                    .network()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Lower-cases the path before `?` and undoes percent-encoding once, so `/%2eenv` and
+/// `/.GIT/HEAD` count like plain text.
+pub fn normalize_path(uri: &[u8]) -> Vec<u8> {
+    let path = uri
+        .iter()
+        .position(|&b| b == b'?')
+        .map_or(uri, |i| &uri[..i]);
+    let mut out = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        let hex = path
+            .get(i + 1..i + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match path[i] == b'%' && hex.is_some() {
+            true => {
+                out.push(hex.unwrap_or_default().to_ascii_lowercase());
+                i += 3;
+            }
+            false => {
+                out.push(path[i].to_ascii_lowercase());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The whitelist entries nobody can remove: traffic from the machine itself.
+pub const LOOPBACK: [&str; 2] = ["127.0.0.0/8", "::1/128"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub ip: IpAddr,
+    pub weight: u32,
+}
+
+/// `Malformed` means the line should have carried an address but does not have the preset's
+/// shape, which points at a log format rustban was not configured for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan {
+    Hit(Hit),
+    Miss,
+    Malformed,
+}
+
+/// A syslog file: time, host, then sshd's own tag, which OpenSSH 9.8+ gives to the split
+/// processes `sshd-session` and `sshd-auth`. The tag has to start the message: another
+/// daemon merely quoting sshd must not count.
+static SSHD: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r#"(?-u)^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^ ]*) [^ ]+ )?sshd(?:-session|-auth)?\[[0-9]+\]: Failed [^ ]+ for (?:invalid user )?.+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ ssh2[ \t]*$"#,
+    )
+});
+static SSHD_JOURNAL: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r#"(?-u)^Failed [^ ]+ for (?:invalid user )?.+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ ssh2[ \t]*$"#,
+    )
+});
+static LIMIT_REQ: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"(?-u)limiting requests,.*? client: (?P<ip>[0-9A-Fa-f.:]+), "));
+// combined (+ an optional trailing "$http_x_forwarded_for"), with `"` and `\` escaped by nginx.
+static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r#"(?-u)^(?P<ip>\S+) \S+ [^"]*\[[^\]]*\] "(?P<req>[^"]*)" (?P<status>[0-9]{3}) \S+(?: "[^"]*"){2}(?: "(?P<xff>[^"]*)")?[ \t]*$"#,
+    )
+});
+static ACCESS_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r"(?-u)\[([0-9]{2})/([A-Za-z]{3})/([0-9]{4}):([0-9]{2}):([0-9]{2}):([0-9]{2}) ([+-])([0-9]{2})([0-9]{2})\]",
+    )
+});
+static ERROR_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"(?-u)^([0-9]{4})/([0-9]{2})/([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ")
+});
+static SYSLOG_TIME: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"(?-u)^([A-Z][a-z]{2}) +([0-9]{1,2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) "));
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MAX_REGEX_BYTES: usize = 1 << 20;
+
+/// `(?-u)` patterns work on bytes, so a username or URI with invalid UTF-8 cannot dodge them.
+fn rx(pattern: &str) -> Regex {
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_BYTES)
+        .build()
+        .expect("built-in pattern")
+}
+
+#[derive(Debug)]
+enum Kind {
+    Sshd(&'static Regex),
+    NginxAccess(WebOpts),
+    NginxLimitReq,
+    Caddy(WebOpts),
+    Custom(Vec<(Regex, u32)>),
+}
+
+#[derive(Debug)]
+pub struct Matcher {
+    kind: Kind,
+}
+
+impl Matcher {
+    /// `journal`: lines are journal MESSAGEs; otherwise they carry a `sshd[pid]:` prefix.
+    pub fn sshd(journal: bool) -> Matcher {
+        Matcher {
+            kind: Kind::Sshd(if journal { &SSHD_JOURNAL } else { &SSHD }),
+        }
+    }
+
+    pub fn nginx_access(web: WebOpts) -> Matcher {
+        Matcher {
+            kind: Kind::NginxAccess(web),
+        }
+    }
+
+    pub fn nginx_limit_req() -> Matcher {
+        Matcher {
+            kind: Kind::NginxLimitReq,
+        }
+    }
+
+    pub fn caddy(web: WebOpts) -> Matcher {
+        Matcher {
+            kind: Kind::Caddy(web),
+        }
+    }
+
+    pub fn custom(rules: &[CustomRule]) -> Result<Matcher, String> {
+        let compiled = rules
+            .iter()
+            .map(|rule| {
+                RegexBuilder::new(&rule.pattern)
+                    .size_limit(MAX_REGEX_BYTES)
+                    .build()
+                    .map(|regex| (regex, rule.weight))
+                    .map_err(|e| format!("`rules`: {:?} is not a valid regex: {e}", rule.pattern))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Matcher {
+            kind: Kind::Custom(compiled),
+        })
+    }
+
+    pub fn scan(&self, line: &[u8]) -> Scan {
+        match &self.kind {
+            Kind::Sshd(regex) => sshd(regex, line),
+            Kind::NginxAccess(web) => access(web, line),
+            Kind::NginxLimitReq => LIMIT_REQ
+                .captures(line)
+                .and_then(|caps| captured_ip(&caps, "ip"))
+                .map_or(Scan::Miss, |ip| Scan::Hit(Hit { ip, weight: 1 })),
+            Kind::Caddy(web) => caddy(web, line),
+            Kind::Custom(rules) => rules
+                .iter()
+                .find_map(|(regex, weight)| {
+                    regex
+                        .captures(line)
+                        .and_then(|caps| captured_ip(&caps, "ip"))
+                        .map(|ip| Hit {
+                            ip,
+                            weight: *weight,
+                        })
+                })
+                .map_or(Scan::Miss, Scan::Hit),
+        }
+    }
+
+    /// When a sample line was written, as far as the preset's log format tells.
+    pub fn sample_time(&self, line: &[u8]) -> Option<Ms> {
+        match &self.kind {
+            Kind::Sshd(_) => journal_time(line).or_else(|| syslog_time(line)),
+            Kind::NginxAccess(_) => access_time(line),
+            Kind::NginxLimitReq => error_time(line),
+            Kind::Caddy(_) => caddy_time(line),
+            Kind::Custom(_) => journal_time(line)
+                .or_else(|| caddy_time(line))
+                .or_else(|| access_time(line))
+                .or_else(|| error_time(line))
+                .or_else(|| syslog_time(line)),
+        }
+    }
+}
+
+fn captured_ip(caps: &regex::bytes::Captures<'_>, name: &str) -> Option<IpAddr> {
+    caps.name(name)
+        .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+        .and_then(|text| IpAddr::from_str(text.trim()).ok())
+}
+
+fn sshd(regex: &Regex, line: &[u8]) -> Scan {
+    match regex
+        .captures(line)
+        .and_then(|caps| captured_ip(&caps, "ip"))
+    {
+        Some(ip) => Scan::Hit(Hit { ip, weight: 1 }),
+        None => Scan::Miss,
+    }
+}
+
+fn access(web: &WebOpts, line: &[u8]) -> Scan {
+    let caps = match ACCESS.captures(line) {
+        Some(caps) => caps,
+        // Every line of an access log is an access record; anything else is the wrong format.
+        None => return Scan::Malformed,
+    };
+    let field = |name: &str| {
+        caps.name(name)
+            .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+    };
+    let mut request = field("req").unwrap_or_default().split(' ');
+    let (method, uri, protocol) = (request.next(), request.next(), request.next());
+    if !uri.is_some_and(|uri| uri.starts_with('/'))
+        || !protocol.is_some_and(|p| p.starts_with("HTTP/"))
+        || method.is_none()
+    {
+        return Scan::Malformed;
+    }
+    // client_ip: the first hop of X-Forwarded-For, which only a trusted proxy may have written.
+    let source = match web.address {
+        Address::RemoteIp => field("ip"),
+        Address::ClientIp => {
+            field("xff").map(|list| list.split(',').next().unwrap_or_default().trim())
+        }
+    };
+    let Some(ip) = source.and_then(|text| IpAddr::from_str(text).ok()) else {
+        return Scan::Malformed;
+    };
+    match web.weight(
+        field("status").and_then(|s| s.parse().ok()),
+        uri.unwrap_or_default().as_bytes(),
+    ) {
+        Some(weight) => Scan::Hit(Hit { ip, weight }),
+        None => Scan::Miss,
+    }
+}
+
+fn caddy(web: &WebOpts, line: &[u8]) -> Scan {
+    let value: Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(_) => return Scan::Malformed,
+    };
+    let request = &value["request"];
+    let field = |name: &str| request[name].as_str();
+    if !request.is_object() {
+        return Scan::Malformed;
+    }
+    if !web.hosts.is_empty() {
+        match field("host") {
+            Some(host)
+                if web
+                    .hosts
+                    .iter()
+                    .any(|allowed| allowed.as_str() == host.to_ascii_lowercase()) => {}
+            // Another site on the same server: not this jail's business, but well formed.
+            _ => return Scan::Miss,
+        }
+    }
+    let source = match web.address {
+        Address::RemoteIp => "remote_ip",
+        Address::ClientIp => "client_ip",
+    };
+    let Some(ip) = field(source).and_then(|text| IpAddr::from_str(text).ok()) else {
+        return Scan::Malformed;
+    };
+    let status = value["status"].as_u64().and_then(|s| u16::try_from(s).ok());
+    match field("uri").and_then(|uri| web.weight(status, uri.as_bytes())) {
+        Some(weight) => Scan::Hit(Hit { ip, weight }),
+        None => Scan::Miss,
+    }
+}
+
+fn journal_time(line: &[u8]) -> Option<Ms> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    Some(
+        value["__REALTIME_TIMESTAMP"]
+            .as_str()?
+            .parse::<u64>()
+            .ok()?
+            / 1000,
+    )
+}
+
+fn caddy_time(line: &[u8]) -> Option<Ms> {
+    let seconds = serde_json::from_slice::<Value>(line).ok()?["ts"].as_f64()?;
+    (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1000.0) as Ms)
+}
+
+fn number(caps: &regex::bytes::Captures<'_>, group: usize) -> Option<u64> {
+    std::str::from_utf8(caps.get(group)?.as_bytes())
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// `group` holds a signed `HHMM` offset; returns it in seconds east of UTC.
+fn offset(
+    caps: &regex::bytes::Captures<'_>,
+    sign: usize,
+    hour: usize,
+    minute: usize,
+) -> Option<i64> {
+    let east = i64::try_from(number(caps, hour)? * 3600 + number(caps, minute)? * 60).ok()?;
+    Some(if caps.get(sign)?.as_bytes().first() == Some(&b'+') {
+        east
+    } else {
+        -east
+    })
+}
+
+fn stamp(
+    year: i64,
+    month: u32,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    offset: i64,
+) -> Option<Ms> {
+    let days = days_from_civil(year, month, u32::try_from(day).ok()?)?;
+    let of_day = i64::try_from(hour * 3600 + minute * 60 + second).ok()?;
+    u64::try_from(
+        days.checked_mul(86_400)?
+            .checked_add(of_day)?
+            .checked_sub(offset)?,
+    )
+    .ok()
+    .map(|s| s * SECOND)
+}
+
+fn access_time(line: &[u8]) -> Option<Ms> {
+    let caps = ACCESS_TIME.captures(line)?;
+    let month = MONTHS
+        .iter()
+        .position(|m| caps.get(2).is_some_and(|g| g.as_bytes() == m.as_bytes()))?;
+    stamp(
+        i64::try_from(number(&caps, 3)?).ok()?,
+        month as u32 + 1,
+        number(&caps, 1)?,
+        number(&caps, 4)?,
+        number(&caps, 5)?,
+        number(&caps, 6)?,
+        offset(&caps, 7, 8, 9)?,
+    )
+}
+
+fn error_time(line: &[u8]) -> Option<Ms> {
+    let caps = ERROR_TIME.captures(line)?;
+    stamp(
+        i64::try_from(number(&caps, 1)?).ok()?,
+        u32::try_from(number(&caps, 2)?).ok()?,
+        number(&caps, 3)?,
+        number(&caps, 4)?,
+        number(&caps, 5)?,
+        number(&caps, 6)?,
+        0,
+    )
+}
+
+/// Syslog files carry no year: take the one that does not put the line in the future.
+fn syslog_time(line: &[u8]) -> Option<Ms> {
+    let caps = SYSLOG_TIME.captures(line)?;
+    let month = MONTHS
+        .iter()
+        .position(|m| caps.get(1).is_some_and(|g| g.as_bytes() == m.as_bytes()))?;
+    let (day, hour, minute, second) = (
+        number(&caps, 2)?,
+        number(&caps, 3)?,
+        number(&caps, 4)?,
+        number(&caps, 5)?,
+    );
+    let (year, _, _) = civil_from_days(i64::try_from(now_ms() / DAY).unwrap_or(0));
+    let at = stamp(year, month as u32 + 1, day, hour, minute, second, 0)?;
+    Some(if at > now_ms().saturating_add(DAY) {
+        stamp(year - 1, month as u32 + 1, day, hour, minute, second, 0)?
+    } else {
+        at
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::HOUR;
+
+    fn ip(text: &str) -> Option<IpAddr> {
+        IpAddr::from_str(text).ok()
+    }
+
+    fn hit(scan: Scan) -> Option<(IpAddr, u32)> {
+        match scan {
+            Scan::Hit(Hit { ip, weight }) => Some((ip, weight)),
+            _ => None,
+        }
+    }
+
+    fn web(address: Address, status: &[(u16, u32)], paths: &[(&str, u32)]) -> WebOpts {
+        WebOpts {
+            address,
+            status_weight: status.iter().copied().collect(),
+            path_weight: paths.iter().map(|(p, w)| (p.to_string(), *w)).collect(),
+            hosts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sshd_failures_take_the_address_from_the_suffix_sshd_writes() {
+        let journal = Matcher::sshd(true);
+        assert_eq!(
+            hit(journal.scan(b"Failed password for root from 203.0.113.5 port 5555 ssh2")),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            hit(journal
+                .scan(b"Failed publickey for invalid user admin from 2001:db8::1 port 4000 ssh2")),
+            Some((ip("2001:db8::1").unwrap(), 1))
+        );
+        assert_eq!(
+            hit(journal
+                .scan(b"Failed none for invalid user x from ::ffff:198.51.100.7 port 1 ssh2")),
+            Some((ip("::ffff:198.51.100.7").unwrap(), 1))
+        );
+        assert_eq!(
+            journal.scan(b"Accepted password for root from 203.0.113.5 port 5555 ssh2"),
+            Scan::Miss
+        );
+        assert_eq!(
+            journal.scan(b"Invalid user admin from 203.0.113.5 port 5555"),
+            Scan::Miss
+        );
+        // The username is attacker text: a forged "from <ip> port <n> ssh2" inside it never wins.
+        assert_eq!(
+            hit(journal.scan(b"Failed password for invalid user x from 6.6.6.6 port 1 ssh2 from 203.0.113.5 port 5555 ssh2")),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        let file = Matcher::sshd(false);
+        assert_eq!(hit(file.scan(b"Jan  5 10:00:00 host sshd[123]: Failed password for root from 203.0.113.5 port 5555 ssh2")), Some((ip("203.0.113.5").unwrap(), 1)));
+        assert_eq!(file.scan(b"Jan  5 10:00:00 host sudo: alice : Failed password for root from 203.0.113.5 port 5555 ssh2"), Scan::Miss);
+        assert_eq!(file.scan(b"Jan  5 10:00:00 host sshd[123]: Failed password for \xff\xfe from 203.0.113.5 port 5555 ssh2"), Scan::Hit(Hit { ip: ip("203.0.113.5").unwrap(), weight: 1 }));
+        // A syslog file as journald or rsyslog writes it, with the split OpenSSH process names.
+        assert_eq!(hit(file.scan(b"Dec 05 01:44:42 instabox-freevps sshd-session[28279]: Failed password for invalid user nosuch from 10.200.99.2 port 56816 ssh2")), Some((ip("10.200.99.2").unwrap(), 1)));
+        assert_eq!(hit(file.scan(b"2026-12-05T01:44:42.123456+00:00 instabox-freevps sshd-auth[99]: Failed password for root from 203.0.113.5 port 5555 ssh2")), Some((ip("203.0.113.5").unwrap(), 1)));
+        // Another daemon quoting sshd in its message is not sshd.
+        assert_eq!(file.scan(b"Dec 05 01:44:42 host evil[123]: sshd[1]: Failed password for root from 6.6.6.6 port 1 ssh2"), Scan::Miss);
+    }
+
+    #[test]
+    fn addresses_fold_to_ban_keys_and_some_are_never_banned() {
+        assert_eq!(
+            Key::fold(ip("203.0.113.5").unwrap(), 64).unwrap().text(),
+            "203.0.113.5"
+        );
+        assert_eq!(
+            Key::fold(ip("fd00:200:99::2").unwrap(), 64).unwrap().text(),
+            "fd00:200:99::/64"
+        );
+        assert_eq!(
+            Key::fold(ip("fd00:200:99::beef").unwrap(), 56)
+                .unwrap()
+                .text(),
+            "fd00:200:99::/56"
+        );
+        assert_eq!(
+            Key::fold(ip("2001:db8:1:2:3:4:5:6").unwrap(), 128)
+                .unwrap()
+                .text(),
+            "2001:db8:1:2:3:4:5:6/128"
+        );
+        for never in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "127.8.8.8",
+            "224.0.0.1",
+            "239.1.2.3",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+        ] {
+            assert!(Key::fold(ip(never).unwrap(), 64).is_none(), "{never}");
+        }
+        assert_eq!(
+            Key::parse("fd00:200:99::/64").unwrap().text(),
+            "fd00:200:99::/64"
+        );
+        assert_eq!(Key::parse("fd00:200:99::1/64"), None);
+        assert_eq!(Key::parse("10.0.0.1/24"), None);
+    }
+
+    #[test]
+    fn whitelist_networks_match_by_prefix() {
+        let net = Cidr::parse("192.168.0.0/16").unwrap();
+        assert!(net.contains(ip("192.168.1.1").unwrap()));
+        assert!(!net.contains(ip("192.169.0.1").unwrap()));
+        assert!(!net.contains(ip("::1").unwrap()));
+        assert_eq!(net.text(), "192.168.0.0/16");
+        assert_eq!(
+            Cidr::parse("2001:db8::/48").unwrap().text(),
+            "2001:db8::/48"
+        );
+        assert_eq!(Cidr::parse("10.1.2.3").unwrap().text(), "10.1.2.3");
+        for bad in [
+            "10.1.2.3/8",
+            "10.0.0.0/33",
+            "::1/129",
+            "nope",
+            "10.0.0.0/",
+            "fd00::/64 ",
+        ] {
+            assert!(Cidr::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nginx_access_scores_status_and_paths_and_takes_the_address_by_position() {
+        let m = Matcher::nginx_access(web(
+            Address::RemoteIp,
+            &[(401, 1), (403, 1)],
+            &[(".env", 20), (".git", 20)],
+        ));
+        let line = |ip: &str, req: &str, status: u16, tail: &str| {
+            format!("{ip} - - [05/Dec/2026:00:00:01 +0000] \"{req}\" {status} 123 \"-\" \"{tail}\"")
+                .into_bytes()
+        };
+        assert_eq!(
+            hit(m.scan(&line(
+                "203.0.113.5",
+                "GET /index.html HTTP/1.1",
+                200,
+                "Mozilla/5.0"
+            ))),
+            None
+        );
+        assert_eq!(
+            m.scan(&line(
+                "203.0.113.5",
+                "GET /index.html HTTP/1.1",
+                200,
+                "Mozilla/5.0"
+            )),
+            Scan::Miss
+        );
+        assert_eq!(
+            hit(m.scan(&line("203.0.113.5", "GET /admin HTTP/1.1", 401, "-"))),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            hit(m.scan(&line("203.0.113.5", "GET /wp-login.php HTTP/1.1", 200, "-"))),
+            None
+        );
+        assert_eq!(
+            hit(m.scan(&line("203.0.113.5", "GET /.git/config HTTP/1.1", 404, "-"))),
+            Some((ip("203.0.113.5").unwrap(), 20))
+        );
+        assert_eq!(
+            hit(m.scan(&line("203.0.113.5", "GET /a/%2EeNV?x=1 HTTP/1.1", 200, "-"))),
+            Some((ip("203.0.113.5").unwrap(), 20))
+        );
+        assert_eq!(
+            hit(m.scan(&line("203.0.113.5", "GET /.git/config HTTP/1.1", 403, "-"))),
+            Some((ip("203.0.113.5").unwrap(), 21))
+        );
+        assert_eq!(
+            m.scan(&line("203.0.113.5", "GET /environment HTTP/1.1", 200, "-")),
+            Scan::Miss
+        );
+        // Text the client controls (user, URI, referer, user agent) never poses as the address
+        // or as the request: nginx escapes `"` inside those fields, so the first raw quote
+        // always opens the real request line.
+        let forged_user = b"203.0.113.5 - u [x] \\x22GET /.env HTTP/1.1\\x22 401 1 \\x22-\\x22 \\x22-\\x22 [05/Dec/2026:00:00:01 +0000] \"GET /index.html HTTP/1.1\" 200 5 \"-\" \"Mozilla\"";
+        assert_eq!(m.scan(forged_user), Scan::Miss);
+        assert_eq!(
+            m.scan(&line(
+                "203.0.113.5",
+                "GET /x HTTP/1.1",
+                200,
+                "Mozilla \\x22 GET /.env HTTP/1.1\\x22 401"
+            )),
+            Scan::Miss
+        );
+        assert_eq!(m.scan(b"this is not an access log line"), Scan::Malformed);
+        assert_eq!(
+            m.scan(&line("not-an-ip", "GET / HTTP/1.1", 401, "-")),
+            Scan::Malformed
+        );
+    }
+
+    #[test]
+    fn nginx_access_can_take_the_address_from_x_forwarded_for() {
+        let m = Matcher::nginx_access(web(Address::ClientIp, &[(401, 1)], &[]));
+        let line = b"10.0.0.9 - - [05/Dec/2026:00:00:01 +0000] \"GET / HTTP/1.1\" 401 1 \"-\" \"-\" \"198.51.100.7, 10.0.0.1\"";
+        assert_eq!(hit(m.scan(line)), Some((ip("198.51.100.7").unwrap(), 1)));
+        let without =
+            b"10.0.0.9 - - [05/Dec/2026:00:00:01 +0000] \"GET / HTTP/1.1\" 401 1 \"-\" \"-\"";
+        assert_eq!(m.scan(without), Scan::Malformed);
+    }
+
+    #[test]
+    fn nginx_limit_req_reads_the_client_field() {
+        let m = Matcher::nginx_limit_req();
+        let line = b"2026/12/05 00:00:01 [error] 123#123: *456 limiting requests, excess: 5.320 by zone \"auth\", client: 203.0.113.5, server: example.com, request: \"GET /login?client: 6.6.6.6, HTTP/1.1\", host: \"example.com\"";
+        assert_eq!(hit(m.scan(line)), Some((ip("203.0.113.5").unwrap(), 1)));
+        assert_eq!(
+            m.scan(b"2026/12/05 00:00:01 [error] 123#123: *456 open() failed, client: 203.0.113.5"),
+            Scan::Miss
+        );
+    }
+
+    #[test]
+    fn caddy_reads_fixed_json_fields() {
+        let mut opts = web(Address::RemoteIp, &[(401, 1)], &[(".env", 20)]);
+        let line = |remote: &str, client: Option<&str>, uri: &str, status: u16, host: &str| {
+            format!(
+                "{{\"level\":\"info\",\"ts\":1764883200.5,\"msg\":\"handled request\",\"request\":{{\"remote_ip\":\"{remote}\",{}\"proto\":\"HTTP/1.1\",\"method\":\"GET\",\"host\":\"{host}\",\"uri\":\"{uri}\",\"headers\":{{\"User-Agent\":[\"x from 6.6.6.6\"]}}}},\"status\":{status},\"resp_headers\":{{}}}}",
+                client.map_or(String::new(), |c| format!("\"client_ip\":\"{c}\","))
+            )
+            .into_bytes()
+        };
+        let m = Matcher::caddy(opts.clone());
+        assert_eq!(
+            hit(m.scan(&line(
+                "203.0.113.5",
+                Some("6.6.6.6"),
+                "/.env",
+                200,
+                "example.com"
+            ))),
+            Some((ip("203.0.113.5").unwrap(), 20))
+        );
+        assert_eq!(
+            m.scan(&line(
+                "203.0.113.5",
+                None,
+                "/wp-login.php",
+                200,
+                "example.com"
+            )),
+            Scan::Miss
+        );
+        assert_eq!(
+            m.scan(b"{\"msg\":\"not an access record\"}"),
+            Scan::Malformed
+        );
+        opts.address = Address::ClientIp;
+        let m = Matcher::caddy(opts.clone());
+        assert_eq!(
+            hit(m.scan(&line(
+                "203.0.113.5",
+                Some("198.51.100.7"),
+                "/",
+                401,
+                "example.com"
+            ))),
+            Some((ip("198.51.100.7").unwrap(), 1))
+        );
+        assert_eq!(
+            m.scan(&line("203.0.113.5", None, "/", 401, "example.com")),
+            Scan::Malformed
+        );
+        opts.address = Address::RemoteIp;
+        opts.hosts = vec!["shop.example.com".to_string()];
+        let m = Matcher::caddy(opts);
+        assert_eq!(
+            m.scan(&line(
+                "203.0.113.5",
+                None,
+                "/.env",
+                200,
+                "other.example.com"
+            )),
+            Scan::Miss
+        );
+        assert_eq!(
+            hit(m.scan(&line("203.0.113.5", None, "/.env", 200, "Shop.Example.com"))),
+            Some((ip("203.0.113.5").unwrap(), 20))
+        );
+    }
+
+    #[test]
+    fn custom_rules_need_a_named_ip_capture() {
+        let rule = |pattern: &str, weight| CustomRule {
+            pattern: pattern.to_string(),
+            weight,
+        };
+        let m = Matcher::custom(&[
+            rule(r"(?-u)login fail for (?P<ip>[0-9.]+) from", 3),
+            rule(r"(?-u)^second (?P<ip>[0-9.]+)$", 5),
+        ])
+        .unwrap();
+        assert_eq!(
+            hit(m.scan(b"x login fail for 198.51.100.7 from y")),
+            Some((ip("198.51.100.7").unwrap(), 3))
+        );
+        assert_eq!(
+            hit(m.scan(b"second 198.51.100.8")),
+            Some((ip("198.51.100.8").unwrap(), 5))
+        );
+        assert_eq!(m.scan(b"login fail for nope from"), Scan::Miss);
+        assert!(Matcher::custom(&[rule("(", 1)]).is_err());
+    }
+
+    #[test]
+    fn sample_times_follow_each_log_format() {
+        const T0: Ms = 1_796_428_800_000; // 2026-12-05T00:00:00Z
+        let sshd = Matcher::sshd(true);
+        let journal = br#"{"__CURSOR":"s=1","__REALTIME_TIMESTAMP":"1796428801123456","MESSAGE":"Failed password for root from 203.0.113.5 port 1 ssh2"}"#;
+        assert_eq!(sshd.sample_time(journal), Some(T0 + 1_123));
+        // A syslog file has no year: the line lands in the current one, not in 1970.
+        assert!(sshd
+            .sample_time(b"Dec  5 01:00:02 host sshd[1]: x")
+            .is_some_and(|at| at > 1_700_000_000_000));
+        let access = Matcher::nginx_access(web(Address::RemoteIp, &[], &[]));
+        assert_eq!(
+            access.sample_time(
+                b"1.2.3.4 - - [05/Dec/2026:01:02:03 +0530] \"GET / HTTP/1.1\" 200 1 \"-\" \"-\""
+            ),
+            Some(T0 - (4 * HOUR + 27 * 60_000 + 57_000))
+        );
+        let limit = Matcher::nginx_limit_req();
+        assert_eq!(
+            limit.sample_time(b"2026/12/05 01:02:03 [error] x"),
+            Some(T0 + HOUR + 2 * 60_000 + 3_000)
+        );
+        assert_eq!(
+            Matcher::caddy(web(Address::RemoteIp, &[], &[])).sample_time(b"{\"ts\":1796428800.5}"),
+            Some(T0 + 500)
+        );
+        assert_eq!(access.sample_time(b"garbage"), None);
+    }
+}

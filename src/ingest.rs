@@ -1,0 +1,708 @@
+//! Log sources: one thread per jail source, matching lines where they are read and handing
+//! only the hits to the engine. Files are followed through inotify through both kinds of
+//! rotation; the journal is read through `journalctl` and resumed after its cursor.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use inotify::{Inotify, WatchDescriptor, WatchMask};
+use serde_json::Value;
+
+use crate::config::{Jail, Source as LogSource};
+use crate::matcher::{Matcher, Scan};
+use crate::state::now_ms;
+use crate::Msg;
+
+/// A line longer than this is dropped whole, up to its newline; what follows is still read.
+pub const MAX_LINE: usize = 32 * 1024;
+const CHUNK: usize = 64 * 1024;
+const TICK: Duration = Duration::from_millis(500);
+/// Lines read in one wake-up above this mean the source is running ahead of rustban.
+const BACKLOG_LINES: usize = 50_000;
+/// More than one malformed line per this many is not reported again.
+const MALFORMED_EVERY: u64 = 1000;
+
+/// The slot a reload swaps a jail's rules in while the source thread keeps running.
+pub type Rules = Arc<RwLock<Arc<Matcher>>>;
+
+/// Reads lines out of any stream through one reused buffer, never holding more than a chunk
+/// and one line.
+pub struct LineReader<R> {
+    inner: R,
+    chunk: Box<[u8]>,
+    start: usize,
+    end: usize,
+    carry: Vec<u8>,
+    line: Vec<u8>,
+    discarding: bool,
+    eof: bool,
+    consumed: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Piece<'a> {
+    Line(&'a [u8]),
+    Eof,
+}
+
+impl<R: Read> LineReader<R> {
+    pub fn new(inner: R) -> Self {
+        LineReader {
+            inner,
+            chunk: vec![0; CHUNK].into_boxed_slice(),
+            start: 0,
+            end: 0,
+            carry: Vec::new(),
+            line: Vec::new(),
+            discarding: false,
+            eof: false,
+            consumed: 0,
+        }
+    }
+
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    /// Bytes of complete lines read so far, newlines included.
+    pub fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Forgets what was buffered and counts from `consumed` on: after the file was
+    /// truncated, or to skip what precedes the position the file was opened at.
+    pub fn reset(&mut self, consumed: u64) {
+        (self.start, self.end, self.eof) = (0, 0, false);
+        self.carry.clear();
+        self.discarding = false;
+        self.consumed = consumed;
+    }
+
+    pub fn read_line(&mut self) -> io::Result<Piece<'_>> {
+        loop {
+            let buffered = &self.chunk[self.start..self.end];
+            let Some(newline) = buffered.iter().position(|&byte| byte == b'\n') else {
+                let tail = &self.chunk[self.start..self.end];
+                if !self.discarding && self.carry.len() + tail.len() > MAX_LINE {
+                    self.carry.clear();
+                    self.discarding = true;
+                }
+                if !self.discarding {
+                    self.carry.extend_from_slice(tail);
+                }
+                (self.start, self.end) = (0, 0);
+                if self.eof {
+                    // A last line without its newline is an unfinished record: dropped.
+                    self.eof = false;
+                    return Ok(Piece::Eof);
+                }
+                self.end = self.inner.read(&mut self.chunk)?;
+                self.eof = self.end == 0;
+                continue;
+            };
+            let complete = &buffered[..newline];
+            let too_long = self.carry.len() + complete.len() > MAX_LINE;
+            self.line.clear();
+            if !self.discarding && !too_long {
+                self.line.extend_from_slice(&self.carry);
+                self.line.extend_from_slice(complete);
+            }
+            self.consumed += self.carry.len() as u64 + complete.len() as u64 + 1;
+            self.carry.clear();
+            self.start += newline + 1;
+            if !too_long && !std::mem::take(&mut self.discarding) {
+                return Ok(Piece::Line(&self.line));
+            }
+        }
+    }
+}
+
+/// Opens a log for reading without ever blocking: a FIFO is refused instead of waited for.
+pub fn open_log(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    let file = File::from(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    match file.metadata()?.file_type().is_file() {
+        true => Ok(file),
+        false => Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+    }
+}
+
+/// Where journald's reader lives on this machine.
+pub fn journalctl_path() -> Option<PathBuf> {
+    ["/usr/bin/journalctl", "/bin/journalctl"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+/// Whoever hears what a source thread runs into.
+trait Notes {
+    fn note(&mut self, text: String);
+}
+
+struct Silent;
+
+impl Notes for Silent {
+    fn note(&mut self, _text: String) {}
+}
+
+struct Ctx {
+    jail: Arc<str>,
+    source: Arc<str>,
+    rules: Rules,
+    tx: SyncSender<Msg>,
+    malformed: u64,
+}
+
+impl Notes for Ctx {
+    /// A diagnostic, lost harmlessly when the engine is busy or shutting down.
+    fn note(&mut self, text: String) {
+        let _ = self.tx.try_send(Msg::Note {
+            source: self.source.clone(),
+            text,
+        });
+    }
+}
+
+impl Ctx {
+    fn scan_one(&mut self, line: &[u8]) {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match rules.scan(line) {
+            Scan::Hit(hit) => {
+                // Blocking on a full queue is the back-pressure: nothing is ever dropped.
+                let _ = self.tx.send(Msg::Hit {
+                    jail: self.jail.clone(),
+                    ip: hit.ip,
+                    weight: hit.weight,
+                    at: now_ms(),
+                });
+            }
+            Scan::Malformed => {
+                // The first one, then one per thousand: a wrong log format shows up at
+                // once without flooding the journal.
+                self.malformed += 1;
+                if self.malformed == 1 || self.malformed.is_multiple_of(MALFORMED_EVERY) {
+                    let _ = self.tx.send(Msg::Malformed {
+                        source: self.source.clone(),
+                        total: self.malformed,
+                    });
+                }
+            }
+            Scan::Miss => {}
+        }
+    }
+}
+
+/// One followed log file.
+struct Follow {
+    path: PathBuf,
+    inotify: Inotify,
+    poll_fd: OwnedFd,
+    events: Vec<u8>,
+    dir_watch: Option<WatchDescriptor>,
+    file_watch: Option<WatchDescriptor>,
+    reader: Option<LineReader<File>>,
+    /// The first open starts at the end: history is never scored.
+    cold: bool,
+    last_note: Option<String>,
+}
+
+impl Follow {
+    /// Fails when the file cannot be read as a regular file right now.
+    fn new(path: PathBuf) -> io::Result<Self> {
+        let inotify = Inotify::init()?;
+        let poll_fd = inotify.as_fd().try_clone_to_owned()?;
+        let mut follow = Follow {
+            path,
+            inotify,
+            poll_fd,
+            events: vec![0; 8192],
+            dir_watch: None,
+            file_watch: None,
+            reader: None,
+            cold: true,
+            last_note: None,
+        };
+        if !follow.open(&mut Silent)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} does not exist", follow.path.display()),
+            ));
+        }
+        follow.watch_dir();
+        Ok(follow)
+    }
+
+    fn watch_dir(&mut self) {
+        if self.dir_watch.is_some() {
+            return;
+        }
+        let dir = self
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(watch) = self.inotify.watches().add(
+            dir,
+            WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::MOVED_FROM | WatchMask::DELETE,
+        ) {
+            self.dir_watch = Some(watch);
+        }
+    }
+
+    /// Opens the path. `Ok(false)`: it is not there; the directory watch says when it returns.
+    fn open(&mut self, notes: &mut dyn Notes) -> io::Result<bool> {
+        match open_log(&self.path) {
+            Ok(mut file) => {
+                let consumed = if self.cold {
+                    let size = file.metadata()?.size();
+                    file.seek(SeekFrom::End(0))?;
+                    self.cold = false;
+                    size
+                } else {
+                    0
+                };
+                let mut reader = LineReader::new(file);
+                reader.reset(consumed);
+                self.file_watch = self
+                    .inotify
+                    .watches()
+                    .add(
+                        &self.path,
+                        WatchMask::MODIFY | WatchMask::MOVE_SELF | WatchMask::DELETE_SELF,
+                    )
+                    .ok();
+                self.reader = Some(reader);
+                self.note(None, notes);
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.note(
+                    Some(format!(
+                        "{} does not exist; waiting for it",
+                        self.path.display()
+                    )),
+                    notes,
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn close(&mut self) {
+        self.reader = None;
+        if let Some(watch) = self.file_watch.take() {
+            let _ = self.inotify.watches().remove(watch);
+        }
+    }
+
+    /// Says something once per change of situation.
+    fn note(&mut self, text: Option<String>, notes: &mut dyn Notes) {
+        if self.last_note != text {
+            if let Some(note) = text.as_ref() {
+                notes.note(note.clone());
+            }
+            self.last_note = text;
+        }
+    }
+
+    fn tick(&mut self, ctx: &mut Ctx) -> io::Result<()> {
+        for _ in 0..8 {
+            if self.reader.is_none() && !self.open(ctx)? {
+                return Ok(());
+            }
+            let reader = self.reader.as_ref().unwrap();
+            let (size, consumed) = (reader.get_ref().metadata()?.size(), reader.consumed());
+            if size < consumed {
+                // copytruncate: the same inode now ends before what was already read.
+                let reader = self.reader.as_mut().unwrap();
+                reader.get_mut().seek(SeekFrom::Start(0))?;
+                reader.reset(0);
+                self.note(
+                    Some(format!(
+                        "{} was truncated; reading it again from its start",
+                        self.path.display()
+                    )),
+                    ctx,
+                );
+            }
+            let mut read = 0;
+            loop {
+                match self.reader.as_mut().unwrap().read_line() {
+                    Ok(Piece::Line(line)) => ctx.scan_one(line),
+                    Ok(Piece::Eof) => break,
+                    Err(e) => return Err(e),
+                }
+                read += 1;
+            }
+            let current = self.reader.as_ref().unwrap().get_ref().metadata()?.ino();
+            let path_inode = match std::fs::metadata(&self.path) {
+                Ok(meta) => Some(meta.ino()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if path_inode == Some(current) {
+                if read >= BACKLOG_LINES {
+                    ctx.note(format!(
+                        "backlog: {read} lines were waiting in {}",
+                        self.path.display()
+                    ));
+                }
+                return Ok(());
+            }
+            // rename + create: the old file is drained, the new one is read from its start.
+            self.close();
+            self.watch_dir();
+            if path_inode.is_none() {
+                self.note(
+                    Some(format!(
+                        "{} was removed; waiting for it to come back",
+                        self.path.display()
+                    )),
+                    ctx,
+                );
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self) {
+        let timeout = rustix::time::Timespec {
+            tv_sec: 0,
+            tv_nsec: TICK.as_millis() as i64 * 1_000_000,
+        };
+        let mut polls = [rustix::event::PollFd::new(
+            &self.poll_fd,
+            rustix::event::PollFlags::IN,
+        )];
+        let _ = rustix::event::poll(&mut polls, Some(&timeout));
+        // Events only wake the tick up: it looks at the file itself.
+        while self.inotify.read_events(&mut self.events).is_ok() {}
+    }
+}
+
+fn file_loop(mut ctx: Ctx, mut follow: Follow, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        if let Err(e) = follow.tick(&mut ctx) {
+            let text = format!("cannot read {}: {e}", follow.path.display());
+            follow.note(Some(text), &mut ctx);
+            follow.close();
+        }
+        follow.wait();
+    }
+}
+
+/// Reads one `journalctl` run to its end. `Ok(())` means a stop was asked for; otherwise the
+/// reason it ended, with `cursor` left at the last entry read.
+fn follow_journal(
+    ctx: &mut Ctx,
+    journalctl: &Path,
+    unit: &str,
+    cursor: &mut Option<String>,
+    pipe: &Mutex<Option<ChildStdin>>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = Command::new(exe);
+    command
+        .arg("__follow")
+        .arg("--")
+        .arg(journalctl)
+        .args(["-f", "-n", "0", "-o", "json"]);
+    if let Some(cursor) = cursor {
+        command.arg(format!("--after-cursor={cursor}"));
+    }
+    // The unit is a match on the trusted `_SYSTEMD_UNIT` field. `-u` would also accept the
+    // `UNIT=` field, which any local process can write into the journal.
+    command
+        .arg(format!("_SYSTEMD_UNIT={unit}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start the journal follower: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("journal follower stdout not captured")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("journal follower stderr not captured")?;
+    {
+        let mut pipe = pipe.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pipe = child.stdin.take();
+        // A stop that arrived before the pipe was published must not be missed.
+        if stop.load(Ordering::Relaxed) {
+            *pipe = None;
+        }
+    }
+    let mut reader = LineReader::new(stdout);
+    while !stop.load(Ordering::Relaxed) {
+        let line = match reader.read_line() {
+            Ok(Piece::Line(line)) => line,
+            Ok(Piece::Eof) => break,
+            Err(e) => {
+                ctx.note(format!("journalctl output could not be read: {e}"));
+                break;
+            }
+        };
+        let entry: Value = match serde_json::from_slice(line) {
+            Ok(entry) => entry,
+            Err(_) => {
+                ctx.note("journalctl printed a line that is not a JSON entry".into());
+                continue;
+            }
+        };
+        // Kept for every entry, so a restart never replays what was already scored.
+        if let Some(seen) = entry["__CURSOR"].as_str() {
+            *cursor = Some(seen.to_string());
+        }
+        if let Some(message) = entry["MESSAGE"].as_str() {
+            ctx.scan_one(message.as_bytes());
+        }
+    }
+    // Closing the pipe makes the follower kill journalctl and exit.
+    *pipe.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let mut complaint = String::new();
+    let _ = stderr.read_to_string(&mut complaint);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let complaint = complaint.trim();
+    Err(match status.code() {
+        Some(code) if complaint.is_empty() => format!("exit status {code}"),
+        Some(code) => format!("exit status {code}: {complaint}"),
+        None => "killed by a signal".into(),
+    })
+}
+
+fn journal_loop(
+    mut ctx: Ctx,
+    journalctl: PathBuf,
+    unit: String,
+    pipe: Arc<Mutex<Option<ChildStdin>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut cursor = None;
+    let mut backoff = Duration::from_secs(1);
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        let ended = follow_journal(&mut ctx, &journalctl, &unit, &mut cursor, &pipe, &stop);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Err(reason) = ended else { break };
+        ctx.note(format!(
+            "journalctl for _SYSTEMD_UNIT={unit} stopped ({reason}); restarting in {}s",
+            backoff.as_secs()
+        ));
+        // Bounded back-off; a child that ran for a while starts the ladder again.
+        backoff = if started.elapsed() > Duration::from_secs(60) {
+            Duration::from_secs(1)
+        } else {
+            backoff.saturating_mul(2).min(Duration::from_secs(30))
+        };
+        let mut waited = Duration::ZERO;
+        while waited < backoff && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+            waited += Duration::from_millis(100);
+        }
+    }
+}
+
+/// A running source thread. Stopping it leaves no descriptor and no child process behind.
+pub struct SourceHandle {
+    pub jail: Arc<str>,
+    pub source: LogSource,
+    pub rules: Rules,
+    stop: Arc<AtomicBool>,
+    /// Closing this pipe tells the follower process to kill journalctl and exit.
+    pipe: Arc<Mutex<Option<ChildStdin>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SourceHandle {
+    /// Starts the thread. For a file it fails at once unless the file is readable now.
+    pub fn start(jail: &Jail, tx: SyncSender<Msg>) -> io::Result<SourceHandle> {
+        let source: Arc<str> = Arc::from(format!("jail '{}' ({})", jail.name, jail.source.label()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pipe = Arc::new(Mutex::new(None));
+        let rules: Rules = Arc::new(RwLock::new(jail.matcher.clone()));
+        let ctx = Ctx {
+            jail: jail.name.clone(),
+            source,
+            rules: rules.clone(),
+            tx,
+            malformed: 0,
+        };
+        let thread = match &jail.source {
+            LogSource::File(path) => {
+                let follow = Follow::new(path.clone())?;
+                let stop = stop.clone();
+                thread::Builder::new()
+                    .name("rustban-tail".into())
+                    .spawn(move || file_loop(ctx, follow, stop))?
+            }
+            LogSource::Journal(unit) => {
+                let unit = unit.clone();
+                let journalctl = journalctl_path()
+                    .ok_or_else(|| io::Error::other("journalctl not found in /usr/bin or /bin"))?;
+                let (stop, pipe) = (stop.clone(), pipe.clone());
+                thread::Builder::new()
+                    .name("rustban-journal".into())
+                    .spawn(move || journal_loop(ctx, journalctl, unit, pipe, stop))?
+            }
+        };
+        Ok(SourceHandle {
+            jail: jail.name.clone(),
+            source: jail.source.clone(),
+            rules,
+            stop,
+            pipe,
+            thread: Some(thread),
+        })
+    }
+
+    /// Stops the thread and waits for it.
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        *self
+            .pipe
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// `rustban __follow -- CMD ARGS...`: runs CMD with the caller's stdio until it exits, or
+/// until stdin closes (the parent is gone, or asked for a stop), then kills it. That is how
+/// the daemon owns journalctl's lifetime without unsafe code: it only has to drop a pipe.
+pub fn follow(args: &[String]) -> i32 {
+    use rustix::fs::OFlags;
+    // Released before the first read below: stdin's lock must not be held twice on one thread.
+    let nonblocking = {
+        let locked = std::io::stdin().lock();
+        rustix::fs::fcntl_getfl(&locked)
+            .and_then(|flags| rustix::fs::fcntl_setfl(&locked, flags | OFlags::NONBLOCK))
+    };
+    if let Err(e) = nonblocking {
+        eprintln!("rustban __follow: cannot make stdin non-blocking: {e}");
+        return 1;
+    }
+    if parent_gone() {
+        return 0;
+    }
+    let Some((program, args)) = args.split_first() else {
+        eprintln!("rustban __follow: no command given");
+        return 2;
+    };
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("rustban __follow: cannot start {program}: {e}");
+            return 1;
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code().unwrap_or(1),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("rustban __follow: cannot wait for {program}: {e}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return 1;
+            }
+        }
+        if parent_gone() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return 0;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// stdin reads as closed once the parent dropped the other end of the pipe.
+fn parent_gone() -> bool {
+    matches!(std::io::stdin().lock().read(&mut [0u8; 1]), Ok(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(pieces: &[&[u8]]) -> Vec<u8> {
+        pieces
+            .iter()
+            .flat_map(|piece| piece.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn lines_split_on_newlines_and_cross_chunk_boundaries_whole() {
+        // A short line, then one long enough to cross a chunk boundary (and still allowed).
+        let mut sample: Vec<u8> = vec![b'x'; 999]
+            .into_iter()
+            .chain(b"\n".iter().copied())
+            .cycle()
+            .take(65_000)
+            .collect();
+        let crossing = vec![b'q'; 700];
+        sample.extend_from_slice(&crossing);
+        sample.extend_from_slice(b"\nlast line without newline");
+        let mut reader = LineReader::new(&sample[..]);
+        for _ in 0..65 {
+            assert!(matches!(reader.read_line(), Ok(Piece::Line(line)) if line.len() == 999));
+        }
+        assert_eq!(reader.read_line().unwrap(), Piece::Line(&crossing));
+        assert!(matches!(reader.read_line(), Ok(Piece::Eof)));
+        assert_eq!(reader.consumed(), (65_000 + 701) as u64);
+    }
+
+    #[test]
+    fn an_overlong_line_is_dropped_whole_and_reading_goes_on() {
+        let sample = text(&[b"first\nse", &vec![b'x'; MAX_LINE], b"x\nvalid\n"]);
+        let mut reader = LineReader::new(&sample[..]);
+        assert!(matches!(reader.read_line(), Ok(Piece::Line(b"first"))));
+        assert!(matches!(reader.read_line(), Ok(Piece::Line(b"valid"))));
+        assert!(matches!(reader.read_line(), Ok(Piece::Eof)));
+        // Exactly the limit (without its newline) is still a line.
+        let at_limit = text(&[&vec![b'y'; MAX_LINE], b"\n"]);
+        let mut reader = LineReader::new(&at_limit[..]);
+        assert!(matches!(reader.read_line(), Ok(Piece::Line(line)) if line.len() == MAX_LINE));
+    }
+}

@@ -5,6 +5,7 @@
 # usage: tests/netns_harness.sh up|down|status|baseline|check-main
 #        tests/netns_harness.sh atk|sut|dst [--] CMD...
 #        eval "$(tests/netns_harness.sh env)"     # export the constants below
+#        eval "$(tests/netns_harness.sh lib)"      # the test library the stage scripts use
 set -euo pipefail
 
 ATK=ns_atk
@@ -27,6 +28,182 @@ ns_exists() { ip netns list | awk '{print $1}' | grep -qx "$1"; }
 
 # The host ruleset carries live packet counters, so compare it with them stripped.
 normalize_ruleset() { nft list ruleset 2>/dev/null | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'; }
+
+# ---- test library for the stage scripts: eval "$(tests/netns_harness.sh lib)" ----
+# A stage script sets ROOT, BIN and CFG, calls stage_init, and uses the rest from there.
+export SSH_TIMEOUT=3 SSHD_UNIT=rustban-test-sshd
+ELEM_JQ='
+    def val: if type == "object" and has("prefix") then "\(.prefix.addr)/\(.prefix.len)" else . end;
+    [.nftables[] | .set? // empty | .elem[]? |
+     (if type == "string" then {val: .} elif has("elem") then (.elem + {timeout: (.elem.timeout // .timeout)}) else . end) |
+     . as $e | (($e.val // $e) | val) as $v | select($v == $a) |
+     (if $e.expires then ($e.expires | tostring) else "permanent" end)] | first // "absent"'
+
+# Poll a shell condition until it holds (0.1s steps); non-zero when `limit` seconds pass first.
+wait_for() {
+    local what=$1 limit=${2:-10}
+    local deadline=$((SECONDS + limit))
+    until eval "$what" >/dev/null 2>&1; do
+        ((SECONDS < deadline)) || return 1
+        sleep 0.1
+    done
+    return 0
+}
+pass() { PASS=$((PASS + 1)); echo "PASS: $*"; }
+fail() { FAIL=$((FAIL + 1)); FAILED+=("$*"); echo "FAIL: $*"; }
+check() { local what=$1; shift; if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi; }
+now_ms() { date +%s%3N; }
+
+# stage_init NAME: a fresh work directory, a clean table, and a record of everything printed.
+stage_init() {
+    [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
+    local name=$1 stamp
+    if pgrep -f "$BIN run" >/dev/null 2>&1; then
+        echo "a rustban daemon is still running; stop it first:" >&2
+        pgrep -af "$BIN run" >&2
+        exit 3
+    fi
+    stamp=$(date +%Y%m%dT%H%M%S)
+    WORK="$RUSTBAN_WORK/runs/$name-$stamp"
+    # A unit name of this run alone: a unit an earlier run left behind cannot be in the way.
+    SSHD_UNIT="rustban-test-sshd-$$"
+    mkdir -p "$WORK" "$RUSTBAN_WORK/records"
+    STATE_DIR="$WORK/state"
+    SOCK="$WORK/control.sock"
+    NFT=/usr/sbin/nft
+    DAEMON_LOG="$WORK/daemon.log"
+    exec > >(tee -a "$RUSTBAN_WORK/records/$name-$stamp.log") 2>&1
+    echo "== $name: $(date -u +%FT%TZ), $("$BIN" --version), kernel $(uname -r), $(nft --version | head -1), $(sshd -V 2>&1 | head -1) =="
+    nft_sut list tables | grep -q 'table inet rustban' && nft_sut delete table inet rustban
+    return 0
+}
+stage_done() {
+    echo "== $1: $PASS passed, $FAIL failed =="
+    ((${#FAILED[@]} == 0)) || printf 'failed: %s\n' "${FAILED[@]}"
+    printf '%s %s passed=%d failed=%d\n' "$1" "${WORK##*/}" "$PASS" "$FAIL" >>"$RUSTBAN_WORK/records/summary.txt"
+    ((FAIL == 0))
+}
+
+# nft inside ns_sut, and questions about the rustban table.
+nft_sut() { ip netns exec "$SUT" nft "$@"; }
+# Seconds left on SET's element ADDR ("permanent" for one without end, "absent" when gone).
+elem_left() { nft_sut -j list set inet rustban "$1" | jq -r --arg a "$2" "$ELEM_JQ"; }
+# Packets the drop rule of SET counted.
+drop_packets() { nft_sut list chain inet rustban prerouting | awk -v s="@${1:-s4_all}" 'index($0, s " counter") { for (i = 1; i <= NF; i++) if ($i == "packets") print $(i + 1) }'; }
+table_present() { nft_sut list tables | grep -q 'table inet rustban'; }
+
+# The CLI, run inside ns_sut against this stage's daemon (or offline when it is stopped).
+rb() { ip netns exec "$SUT" "$BIN" "$@" -c "$CFG" --state-dir "$STATE_DIR" --socket "$SOCK" --nft "$NFT"; }
+rb_pid() { rb status 2>/dev/null | sed -n 's/^daemon=running pid=\([0-9]*\).*/\1/p'; }
+# When the ban of IP (as `status` lists it) runs out, in ms since the epoch.
+ban_until() { rb status | awk -v ip="$1" -v jail="$2" '$1 == ip && $3 == jail { print $NF }' | tr -d ')' | while read -r at; do date -d "$at" +%s%3N; done; }
+rb_start() {
+    ip netns exec "$SUT" setsid nohup "$BIN" run -c "$CFG" --state-dir "$STATE_DIR" --socket "$SOCK" --nft "$NFT" >>"$DAEMON_LOG" 2>&1 </dev/null &
+    wait_for 'test -n "$(rb_pid)"' "${1:-10}" || { echo "---- daemon log:" >&2; tail -n 20 "$DAEMON_LOG" >&2; return 1; }
+    return 0
+}
+rb_stop() {
+    local pid
+    pid=$(rb_pid)
+    [ -n "$pid" ] || return 0
+    kill "$pid"
+    wait_for '! kill -0 "$pid" 2>/dev/null' 10 || { echo "daemon $pid did not exit" >&2; kill -9 "$pid"; return 1; }
+    return 0
+}
+
+# A real sshd in ns_sut, run by systemd (so its lines reach the journal with a trusted unit)
+# and fed by real ssh clients from ns_atk that always give a wrong password.
+sshd_prepare() {
+    ssh-keygen -q -N '' -t ed25519 -f "$WORK/ssh_host_ed25519_key"
+    cat >"$WORK/sshd_config" <<EOF
+Port $SUT_SSH_PORT
+HostKey "$WORK/ssh_host_ed25519_key"
+PidFile "$WORK/sshd.pid"
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PubkeyAuthentication no
+PermitRootLogin prohibit-password
+PerSourcePenalties no
+UsePAM no
+LogLevel VERBOSE
+EOF
+    printf '#!/bin/sh\necho definitely-the-wrong-password\n' >"$WORK/askpass"
+    chmod 755 "$WORK/askpass"
+}
+sshd_start() {
+    systemctl reset-failed "$SSHD_UNIT.service" 2>/dev/null
+    systemd-run --quiet --unit="$SSHD_UNIT" --property="NetworkNamespacePath=/run/netns/$SUT" --property=Restart=no \
+        /usr/sbin/sshd -D -f "$WORK/sshd_config" || return 1
+    wait_for 'echo | ip netns exec "$ATK" nc -w 2 "$SUT4" "$SUT_SSH_PORT" 2>/dev/null | grep -q "^SSH-"' 10 || return 1
+    return 0
+}
+sshd_stop() { systemctl stop "$SSHD_UNIT.service" 2>/dev/null; systemctl reset-failed "$SSHD_UNIT.service" 2>/dev/null; }
+# One attempt from ns_atk (optionally from SOURCE): 0 when sshd answered and refused the
+# password, 1 when nothing answered.
+ssh_try() {
+    local target=$1 source=${2:-}
+    SSH_ASKPASS="$WORK/askpass" SSH_ASKPASS_REQUIRE=force ip netns exec "$ATK" ssh -n \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+        -o ConnectTimeout="$SSH_TIMEOUT" ${source:+-b "$source"} -p "$SUT_SSH_PORT" "$target" true \
+        </dev/null >/dev/null 2>"$WORK/ssh.err"
+    grep -q "Permission denied" "$WORK/ssh.err"
+}
+# N refused attempts; 0 when sshd answered all of them.
+fail_ssh() {
+    local n=$1 target=$2 source=${3:-} i
+    for ((i = 0; i < n; i++)); do
+        ssh_try "$target" "$source" || return 1
+    done
+    return 0
+}
+atk_addr() { ip -n "$ATK" addr show dev "$ATK_IF" | grep -qw "$1" || ip -n "$ATK" addr add "$1/24" dev "$ATK_IF"; }
+
+# An echo server in ns_sut that logs what it receives, and a client that keeps one
+# connection open across a ban.
+echo_start() {
+    cat >"$WORK/echo_server.py" <<'PY'
+import socket, sys, threading, time
+def serve(conn):
+    with open(sys.argv[2], "a") as log, conn:
+        while data := conn.recv(1024):
+            log.write(f"{time.time():.3f} {data!r}\n")
+            log.flush()
+            conn.sendall(data)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("0.0.0.0", int(sys.argv[1])))
+srv.listen(16)
+while conn := srv.accept()[0]:
+    threading.Thread(target=serve, args=(conn,)).start()
+PY
+    cat >"$WORK/echo_probe.py" <<'PY'
+import os, socket, sys, time
+host, port, source, flag = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+with socket.socket() as s:
+    s.settimeout(5)
+    s.bind((source, 0))
+    s.connect((host, port))
+    s.sendall(b"ping1\n")
+    print("ping1 ->", s.recv(100).decode().strip(), flush=True)
+    deadline = time.time() + 60
+    while not os.path.exists(flag) and time.time() < deadline:
+        time.sleep(0.05)
+    s.sendall(b"ping2\n")
+    try:
+        print("ping2 ->", s.recv(100).decode().strip() or "closed", flush=True)
+    except socket.timeout:
+        print("ping2 -> no reply within 5s", flush=True)
+PY
+    : >"$WORK/echo.log"
+    ip netns exec "$SUT" setsid nohup python3 "$WORK/echo_server.py" "$SUT_ECHO_PORT" "$WORK/echo.log" >/dev/null 2>&1 </dev/null &
+    ECHO_PID=$!
+    wait_for 'echo | ip netns exec "$ATK" nc -w 2 -q 1 "$SUT4" "$SUT_ECHO_PORT" 2>/dev/null | grep -q . || [ -s "$WORK/echo.log" ]' 10
+}
+echo_stop() { [ -n "${ECHO_PID:-}" ] && kill "$ECHO_PID" 2>/dev/null || true; }
+echo_probe() {   # SOURCE FLAGFILE: one connection held open; prints both replies
+    ip netns exec "$ATK" python3 "$WORK/echo_probe.py" "$SUT4" "$SUT_ECHO_PORT" "$1" "$2"
+}
 
 case "${1:-}" in
 up)
@@ -119,6 +296,13 @@ export SUT_SSH_PORT=$SUT_SSH_PORT SUT_ECHO_PORT=$SUT_ECHO_PORT SUT_OTHER_PORT=$S
 export RUSTBAN_WORK=$RUSTBAN_WORK
 EOF
     ;;
+lib)
+    echo 'PASS=0; FAIL=0; FAILED=(); ECHO_PID='
+    declare -p SSH_TIMEOUT SSHD_UNIT ELEM_JQ
+    declare -f wait_for pass fail check now_ms stage_init stage_done nft_sut elem_left drop_packets table_present \
+        rb rb_pid ban_until rb_start rb_stop sshd_prepare sshd_start sshd_stop ssh_try fail_ssh atk_addr \
+        echo_start echo_stop echo_probe
+    ;;
 baseline)
     need_root
     mkdir -p "$BASELINE"
@@ -147,7 +331,7 @@ check-main)
     exit $rc
     ;;
 *)
-    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
