@@ -58,6 +58,20 @@ sudo tests/stage4_bench_chaos.sh
 
 ## Install
 
+On a Debian/Ubuntu x86_64 host, one command verifies the release, installs or upgrades the
+binary and unit, keeps an existing `/etc/rustban/config.toml` and `/var/lib/rustban`, and
+starts the service:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jasper-khan/RustSentinel/main/scripts/install.sh | sudo bash
+```
+
+Review `/etc/rustban/config.toml` after the first run: the shipped example enables the
+`sshd` jail in enforce mode.
+
+The manual steps below install the same files from a release tarball, for when every file
+should be inspected first.
+
 A release tarball contains the binary, the unit, the example configuration and the docs:
 
 ```
