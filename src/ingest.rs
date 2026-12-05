@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -174,6 +174,7 @@ struct Ctx {
     source: Arc<str>,
     rules: Rules,
     tx: SyncSender<Msg>,
+    stop: Arc<AtomicBool>,
     malformed: u64,
 }
 
@@ -188,6 +189,25 @@ impl Notes for Ctx {
 }
 
 impl Ctx {
+    /// Back-pressure: wait for room in the queue, but not past a stop request. The engine
+    /// thread that drains the queue is also the thread that waits for this one on reload,
+    /// so an unbounded wait here would deadlock both.
+    fn send(&self, msg: Msg) {
+        let mut msg = msg;
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(returned)) => {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(TICK / 50);
+                    msg = returned;
+                }
+            }
+        }
+    }
+
     fn scan_one(&mut self, line: &[u8]) {
         let rules = self
             .rules
@@ -196,8 +216,9 @@ impl Ctx {
             .clone();
         match rules.scan(line) {
             Scan::Hit(hit) => {
-                // Blocking on a full queue is the back-pressure: nothing is ever dropped.
-                let _ = self.tx.send(Msg::Hit {
+                // Blocking on a full queue is the back-pressure: nothing is ever dropped
+                // unless the source is being stopped.
+                self.send(Msg::Hit {
                     jail: self.jail.clone(),
                     ip: hit.ip,
                     weight: hit.weight,
@@ -209,7 +230,7 @@ impl Ctx {
                 // once without flooding the journal.
                 self.malformed += 1;
                 if self.malformed == 1 || self.malformed.is_multiple_of(MALFORMED_EVERY) {
-                    let _ = self.tx.send(Msg::Malformed {
+                    self.send(Msg::Malformed {
                         source: self.source.clone(),
                         total: self.malformed,
                     });
@@ -583,6 +604,7 @@ impl SourceHandle {
             source,
             rules: rules.clone(),
             tx,
+            stop: stop.clone(),
             malformed: 0,
         };
         let thread = match &jail.source {
@@ -764,5 +786,44 @@ mod tests {
             reader.consumed(),
             sample.len()
         );
+    }
+
+    #[test]
+    fn a_full_queue_does_not_hold_a_stopping_source() {
+        use crate::config::CustomRule;
+        use std::sync::mpsc::{channel, sync_channel};
+
+        let (tx, rx) = sync_channel(1);
+        tx.send(Msg::Note {
+            source: "full".into(),
+            text: String::new(),
+        })
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let matcher = Matcher::custom(&[CustomRule {
+            pattern: "(?P<ip>[0-9.]+)".into(),
+            weight: 1,
+        }])
+        .unwrap();
+        let mut ctx = Ctx {
+            jail: "test".into(),
+            source: "test".into(),
+            rules: Arc::new(RwLock::new(Arc::new(matcher))),
+            tx,
+            stop: Arc::clone(&stop),
+            malformed: 0,
+        };
+        stop.store(true, Ordering::Relaxed);
+        let (done, finished) = channel();
+        let worker = thread::spawn(move || {
+            ctx.scan_one(b"192.0.2.1");
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "scan_one ignored the stop flag while the queue was full"
+        );
+        worker.join().unwrap();
+        drop(rx);
     }
 }

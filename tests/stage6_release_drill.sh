@@ -105,6 +105,18 @@ wait_service() {
 trap 'sshd_stop; [ -n "${NGINX_PID:-}" ] && kill "$NGINX_PID" 2>/dev/null' EXIT
 
 echo "== 0. clean the host, rebuild the test topology =="
+if [ -e "$UNIT" ]; then
+    # The guard must refuse resources it has no marker for: hide the marker, ask again.
+    mv "$DRILL_MARKER" "$RUSTBAN_WORK/drill-marker.saved"
+    if ( drill_guard ) >/dev/null 2>&1; then
+        fail "the drill guard accepted an installation it does not own"
+    else
+        pass "the drill guard refuses an installation it does not own"
+    fi
+    mv "$RUSTBAN_WORK/drill-marker.saved" "$DRILL_MARKER"
+fi
+drill_guard
+drill_claim
 systemctl stop rustban 2>/dev/null
 systemctl disable rustban 2>/dev/null
 systemctl reset-failed rustban 2>/dev/null
@@ -298,6 +310,7 @@ remove_file /var/lib/rustban/state.json.bak
 remove_file /var/lib/rustban/config.toml.bak
 remove_file "$STATE"
 remove_file /var/lib/rustban/lock
+remove_file "$DRILL_MARKER"
 rmdir /var/lib/rustban 2>/dev/null
 rmdir /etc/rustban 2>/dev/null
 rmdir /run/rustban 2>/dev/null
@@ -305,6 +318,7 @@ if id rustban >/dev/null 2>&1; then userdel rustban; fi
 check "no test namespace remains" bash -c '! ip netns list | grep -Eq "^(ns_atk|ns_sut|ns_dst)"'
 check "no test veth remains" bash -c '! ip link show veth_atk 2>/dev/null && ! ip link show veth_sut_in 2>/dev/null && ! ip link show veth_sut_out 2>/dev/null && ! ip link show veth_dst 2>/dev/null'
 check "no rustban unit remains" bash -c '! systemctl list-unit-files "rustban*" --no-legend | grep -q .'
+check "the drill ownership marker is gone" test ! -e "$DRILL_MARKER"
 check "the main namespace still matches the Stage 0 baseline" "$H" check-main
 pass "teardown: namespaces, units, drop-in, account and the rustban table are gone"
 check "the report_only web jail wrote its audit" bash -c 'journalctl -u rustban --no-pager -q --since "$1" -n 500 | grep -q "event=report_only jail=web ip=10.200.99.4"' _ "$DRILL_SINCE"

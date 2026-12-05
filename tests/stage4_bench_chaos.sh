@@ -31,6 +31,17 @@ wait_elem() {
     wait_for "elem_present $set $ip" "$limit"
 }
 vm_key() { awk -v k="$2" '$1 == k":" { print $2 }' "/proc/$1/status"; }
+# The read offset of PID's open descriptor for FILE, so "still unread" is measured
+# independently of the script's own wait for the ban element.
+fd_pos() {
+    local pid=$1 path=$2 fd
+    for fd in /proc/"$pid"/fd/*; do
+        [ "$(readlink "$fd" 2>/dev/null)" = "$path" ] || continue
+        awk '$1 == "pos:" { print $2 }' "/proc/$pid/fdinfo/${fd##*/}"
+        return 0
+    done
+    return 1
+}
 
 trap 'chattr -i "$STATE_DIR" 2>/dev/null; rm -f "$WORK/nft-refuses" 2>/dev/null; rb_stop; sshd_stop' EXIT
 sshd_prepare
@@ -154,6 +165,8 @@ with open(path, "w") as f:
         f.write(line.format("192.0.2.250", 401))
 PY
 FLOOD_LINES=$(wc -l <"$WORK/flood-sample.log")
+FLOOD_BYTES=$(stat -c%s "$WORK/flood-sample.log")
+HTTP_UNREAD_AT_BAN=-1
 check "the backlog sample is exactly 200,000 lines" test "$FLOOD_LINES" = 200000
 T_FLOOD=$(now_ms)
 cat "$WORK/flood-sample.log" >>"$WORK/flood-live.log" &
@@ -164,6 +177,13 @@ ssh_try "nosuch@$SUT4" "$SSH_IP" || fail "the third ssh attempt did not reach ss
 if wait_elem s4_all "$SSH_IP" 2; then
     SSH_BAN_MS=$(( $(now_ms) - T0 ))
     pass "the SSH ban was visible ${SSH_BAN_MS}ms after the threshold-crossing attempt"
+    if FLOOD_POS=$(fd_pos "$PID" "$WORK/flood-live.log"); then
+        HTTP_UNREAD_AT_BAN=$(( FLOOD_BYTES - FLOOD_POS ))
+        check "the HTTP backlog was still unread when the SSH ban reached the kernel (${HTTP_UNREAD_AT_BAN} bytes)" test "$HTTP_UNREAD_AT_BAN" -gt 0
+        pass "independent offset observation: HTTP offset ${FLOOD_POS} of ${FLOOD_BYTES} bytes at ban detection"
+    else
+        fail "the follower's HTTP offset could not be read at ban detection"
+    fi
 else
     SSH_BAN_MS=99999
     fail "no SSH ban appeared during the HTTP backlog"
@@ -357,7 +377,9 @@ echo "== record =="
     echo "bench_idle_cpu_pct=$IDLE_CPU_PCT"
     echo "bench_flood_lines=200000"
     echo "bench_flood_hits=$FLOOD_HITS"
+    echo "bench_flood_bytes=$FLOOD_BYTES"
     echo "bench_flood_drain_ms=$FLOOD_DRAIN_MS"
+    echo "bench_http_unread_at_ban_bytes=$HTTP_UNREAD_AT_BAN"
     echo "bench_ssh_ban_ms=$SSH_BAN_MS"
     echo "bench_peak_rss_kib=$PEAK_RSS"
     echo "bench_latency_rounds=100"

@@ -84,6 +84,35 @@ stage_done() {
     ((FAIL == 0))
 }
 
+# The drill installs a unit, an account and paths on the host itself. A marker in the state
+# directory records that these resources belong to the drill; without it, existing resources
+# may be a real installation the drill must never wipe.
+DRILL_MARKER=/var/lib/rustban/.rustban-drill-owned
+drill_guard() {
+    [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
+    [ -e "$DRILL_MARKER" ] && return 0
+    local conflicts=() path
+    for path in /usr/local/sbin/rustban /etc/systemd/system/rustban.service /etc/rustban /var/lib/rustban /run/rustban; do
+        [ -e "$path" ] && conflicts+=("$path")
+    done
+    id rustban >/dev/null 2>&1 && conflicts+=("the rustban account")
+    systemctl list-unit-files 'rustban*' --no-legend 2>/dev/null | grep -q . && conflicts+=("a rustban systemd unit")
+    nft list table inet rustban >/dev/null 2>&1 && conflicts+=("nft table inet rustban in the main namespace")
+    if ns_exists "$SUT" && ip netns exec "$SUT" nft list table inet rustban >/dev/null 2>&1; then
+        conflicts+=("nft table inet rustban in $SUT")
+    fi
+    if ((${#conflicts[@]})); then
+        echo "refusing to run: these resources exist and were not created by this drill:" >&2
+        printf '  %s\n' "${conflicts[@]}" >&2
+        echo "remove them, or run the drill on a host without that installation" >&2
+        exit 3
+    fi
+}
+drill_claim() {
+    install -d -m 0700 /var/lib/rustban
+    : >"$DRILL_MARKER"
+}
+
 # nft inside ns_sut, and questions about the rustban table.
 nft_sut() { ip netns exec "$SUT" nft "$@"; }
 # Seconds left on SET's element ADDR ("permanent" for one without end, "absent" when gone).
@@ -298,9 +327,9 @@ EOF
     ;;
 lib)
     echo 'PASS=0; FAIL=0; FAILED=(); ECHO_PID='
-    declare -p SSH_TIMEOUT SSHD_UNIT ELEM_JQ
-    declare -f wait_for pass fail check now_ms stage_init stage_done nft_sut elem_left drop_packets table_present \
-        rb rb_pid ban_until rb_start rb_stop sshd_prepare sshd_start sshd_stop ssh_try fail_ssh atk_addr \
+    declare -p SSH_TIMEOUT SSHD_UNIT ELEM_JQ DRILL_MARKER
+    declare -f wait_for pass fail check now_ms stage_init stage_done drill_guard drill_claim nft_sut elem_left drop_packets table_present \
+        rb rb_pid ban_until rb_start rb_stop sshd_prepare sshd_start sshd_stop ssh_try fail_ssh atk_addr ns_exists \
         echo_start echo_stop echo_probe
     ;;
 baseline)

@@ -472,6 +472,38 @@ else
 fi
 rb unban "$D" >/dev/null
 
+echo "== 8b. an offline sample drops an over-limit line exactly like the follower =="
+python3 - "$WORK/line-sample.log" <<'PY'
+import sys
+with open(sys.argv[1], "w") as f:
+    for length, ip in ((32768, "192.0.2.31"), (32769, "192.0.2.32"), (64, "192.0.2.33")):
+        body = f"2026-12-05T00:00:00Z {ip} sample"
+        f.write(body + " " * (length - len(body)) + "\n")
+PY
+cat >"$WORK/sample.toml" <<EOF
+[jail.sample]
+enabled = true
+preset = "custom"
+log = "$WORK/auth.log"
+mode = "report_only"
+scope = "all"
+window = "5m"
+threshold = 1
+ban_time = "1m"
+
+[[jail.sample.rules]]
+pattern = "(?P<ip>[0-9.]+) sample"
+EOF
+if "$BIN" test -c "$WORK/sample.toml" --jail sample "$WORK/line-sample.log" >"$WORK/offline-sample.out" 2>&1; then
+    pass "the offline test read the sample"
+else
+    fail "the offline test failed"; cat "$WORK/offline-sample.out"
+fi
+check "the offline test counts the two lines inside the limit" grep -q "sample: 2 line(s), 2 hit(s)" "$WORK/offline-sample.out"
+check "the offline test scores the 32,768-byte boundary line" grep -q "192.0.2.31" "$WORK/offline-sample.out"
+check "the offline test discards the 32,769-byte line" bash -c '! grep -q "192.0.2.32" "$1"' _ "$WORK/offline-sample.out"
+check "the offline test scores the line after the over-limit one" grep -q "192.0.2.33" "$WORK/offline-sample.out"
+
 echo "== 9. a FIFO source is refused without blocking startup or reload =="
 write_fifo
 if rb check -c "$WORK/base.toml" >"$WORK/check.out" 2>&1; then
@@ -535,6 +567,41 @@ rb_stop
 sleep 0.3
 check "no __follow process outlives the daemon" test -z "$(pgrep -f 'rustban [_]_follow' || true)"
 check "no journalctl outlives the daemon" test -z "$(pgrep -f 'journalctl -f -n 0 -o [j]son' || true)"
+
+echo "== 10b. a reload applies a changed reconcile interval =="
+sed 's/^reconcile_interval_secs = 2$/reconcile_interval_secs = 30/' "$WORK/base.toml" >"$WORK/interval.toml"
+CFG="$WORK/interval.toml"
+rb_start || { fail "the daemon did not start on the 30s interval"; stage_done stage3; exit 1; }
+PID=$(rb_pid)
+FOREIGN=198.18.201.7
+T0=$(now_ms)
+# The daemon reloads the file it was started with, so rewrite that same file.
+sed 's/^reconcile_interval_secs = 30$/reconcile_interval_secs = 2/' "$WORK/interval.toml" >"$WORK/interval.new"
+mv "$WORK/interval.new" "$WORK/interval.toml"
+rb reload >"$WORK/reload.out" 2>&1 || fail "the interval reload was refused"
+nft_sut add element inet rustban s4_all { $FOREIGN }
+check "the injected element is in the kernel after the reload" test "$(elem_left s4_all "$FOREIGN")" != absent
+if wait_for "test \"\$(elem_left s4_all $FOREIGN)\" = absent" 8; then
+    ELAPSED=$(( $(now_ms) - T0 ))
+    pass "the reload applied the new 2s interval (difference cleared in ${ELAPSED}ms)"
+    check "the new interval took effect well before the old 30s one" between 0 "$ELAPSED" 7999
+else
+    fail "the daemon kept the old 30s reconcile interval after reload"
+fi
+check "the daemon still has a clean structure after the interval reload" status_says "structure ok"
+
+echo "== 11. offline status keeps the kernel view when the state file is damaged =="
+rb_stop
+cp "$STATE_DIR/state.json" "$WORK/state-good.json"
+printf '{ this is not json\n' >"$STATE_DIR/state.json"
+if STATUS_OUT=$(rb status 2>&1); then
+    pass "offline status exits 0 with a damaged state file"
+else
+    fail "offline status failed on a damaged state file"
+fi
+check "the damaged state is reported as degraded" grep -q "state=degraded" <<<"$STATUS_OUT"
+check "the kernel view is still shown" grep -q "kernel=table inet rustban present" <<<"$STATUS_OUT"
+cp "$WORK/state-good.json" "$STATE_DIR/state.json"
 
 echo "== teardown =="
 rb_stop

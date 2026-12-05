@@ -349,7 +349,9 @@ fn dry_run(opts: &Opts, jail: &str, file: &Path) -> ExitCode {
     for line in sample
         .split(b'\n')
         .map_while(Result::ok)
-        .filter(|line| !line.is_empty())
+        // The follower drops an over-limit line whole; a sample must score the same
+        // bytes the same way.
+        .filter(|line| !line.is_empty() && line.len() <= ingest::MAX_LINE)
     {
         lines += 1;
         let at = jail.matcher.sample_time(&line).unwrap_or_else(|| {
@@ -483,16 +485,22 @@ fn offline(opts: &Opts, request: Request) -> Result<String, String> {
     let cfg = load_config(&opts.config)?;
     if matches!(request, Request::Status) {
         // Read-only, so it takes no lock: it can never delay or derail a daemon that is
-        // just starting.
-        let state = State::load(&opts.state_path())
-            .map_err(|e| format!("the state cannot be read: {e}"))?;
+        // just starting. A damaged state file must not hide the kernel: report the state
+        // as degraded and still show what nftables holds.
+        let (state, degraded) = match State::load(&opts.state_path()) {
+            Ok(state) => (state, None),
+            Err(e) => (
+                State::default(),
+                Some(format!("the state cannot be read: {e}")),
+            ),
+        };
         let mut engine = Engine::new(
             cfg,
             opts.config.clone(),
             opts.state_path(),
             Firewall::new(opts.nft.clone()),
             state,
-            None,
+            degraded,
             None,
         );
         return Ok(engine.status_text(false));
@@ -988,6 +996,8 @@ impl Engine {
             return Err(format!("{ip} is in ignore_ips"));
         }
         let before = self.state.clone();
+        let was_persisted = self.persisted;
+        let prev_flush = self.flush_due;
         let (ban, evicted) = self.state.ban(
             key,
             MANUAL_JAIL,
@@ -1005,6 +1015,8 @@ impl Engine {
             // The command failed before anything reached the disk: undo it, so a later
             // retry cannot bring back a ban the administrator was told had failed.
             self.state = before;
+            self.persisted = was_persisted;
+            self.flush_due = prev_flush;
         } else {
             audit!(
                 "info",
@@ -1044,6 +1056,8 @@ impl Engine {
         let key =
             Key::fold(ip, self.cfg.ipv6_prefix).ok_or_else(|| format!("{ip} is never banned"))?;
         let before = self.state.clone();
+        let was_persisted = self.persisted;
+        let prev_flush = self.flush_due;
         let lifted = self.state.unban(&key, jail, now_ms());
         if lifted.is_empty() {
             return Err(format!(
@@ -1061,6 +1075,8 @@ impl Engine {
         {
             // Not on disk: undo it, exactly like manual_ban.
             self.state = before;
+            self.persisted = was_persisted;
+            self.flush_due = prev_flush;
         } else {
             for ban in &lifted {
                 audit!(
@@ -1238,10 +1254,16 @@ impl Engine {
 
     /// The engine's thread: everything that changes the state or the kernel happens here.
     fn serve(&mut self, rx: Receiver<Msg>) {
-        let interval = Duration::from_millis(self.cfg.reconcile_interval_ms);
+        let mut interval = Duration::from_millis(self.cfg.reconcile_interval_ms);
         let mut next_reconcile = Instant::now() + interval;
         loop {
             let now = Instant::now();
+            let configured = Duration::from_millis(self.cfg.reconcile_interval_ms);
+            if configured != interval {
+                // A reload changed the interval; the schedule made with the old one is stale.
+                interval = configured;
+                next_reconcile = now + interval;
+            }
             if self.reconcile_soon || now >= next_reconcile {
                 self.reconcile_soon = false;
                 if self.degraded.is_none() {
@@ -1552,5 +1574,15 @@ mod tests {
             .unwrap_err()
             .contains("damaged"));
         assert!(engine.commit("flush").is_err());
+    }
+
+    #[test]
+    fn a_failed_manual_save_restores_the_persistence_flags() {
+        let mut engine = engine(SSHD);
+        engine.state_path = PathBuf::from("/nonexistent-rustban-test/state.json");
+        assert!(engine.manual_ban("203.0.113.5", "5m").is_err());
+        assert!(engine.state.is_empty());
+        assert!(engine.persisted);
+        assert!(engine.flush_due.is_none());
     }
 }

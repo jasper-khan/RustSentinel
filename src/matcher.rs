@@ -197,24 +197,25 @@ static SSHD_JOURNAL: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?-u)^Failed [^ ]+ for (?:invalid user )?.+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ ssh2[ \t]*$"#,
     )
 });
-/// The optional syslog prefix and sshd tag, so the same message matches in a file and in
-/// the journal's `MESSAGE` field.
-const SSHD_TAG: &str = r"(?-u)(?:(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^ ]*) [^ ]+ )?sshd(?:-session|-auth)?\[[0-9]+\]: )?";
-static SSHD_SCAN_INVALID: LazyLock<Regex> = LazyLock::new(|| {
-    rx(&format!(
-        "{SSHD_TAG}Invalid user .+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: ssh2)?(?: \\[preauth\\])?[ \t]*$"
-    ))
-});
-static SSHD_SCAN_CLOSED: LazyLock<Regex> = LazyLock::new(|| {
-    rx(&format!(
-        "{SSHD_TAG}Connection closed by (?:authenticating|invalid) user .+? (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: \\[preauth\\])?[ \t]*$"
-    ))
-});
-static SSHD_SCAN_MAX: LazyLock<Regex> = LazyLock::new(|| {
-    rx(&format!(
-        "{SSHD_TAG}(?:error: )?maximum authentication attempts exceeded for .+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: ssh2)?(?: \\[preauth\\])?[ \t]*$"
-    ))
-});
+/// The pre-authentication lines `sshd_scan` counts. A file line must start with sshd's own
+/// syslog tag; a journal `MESSAGE` is the bare message. Both are anchored: another daemon
+/// quoting sshd text in the middle of its own line must never ban an address.
+const SSHD_SCAN_MESSAGES: [&str; 3] = [
+    r"(?:error: )?maximum authentication attempts exceeded for .+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: ssh2)?(?: \[preauth\])?[ \t]*$",
+    r"Connection closed by (?:authenticating|invalid) user .+? (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: \[preauth\])?[ \t]*$",
+    r"Invalid user .+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: ssh2)?(?: \[preauth\])?[ \t]*$",
+];
+fn sshd_scan(journal: bool) -> Vec<Regex> {
+    let tag = if journal {
+        r"(?-u)^"
+    } else {
+        r"(?-u)^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^ ]*) [^ ]+ )?sshd(?:-session|-auth)?\[[0-9]+\]: "
+    };
+    SSHD_SCAN_MESSAGES
+        .iter()
+        .map(|body| rx(&format!("{tag}{body}")))
+        .collect()
+}
 static LIMIT_REQ: LazyLock<Regex> =
     LazyLock::new(|| rx(r"(?-u)limiting requests,.*? client: (?P<ip>[0-9A-Fa-f.:]+), "));
 // combined (+ an optional trailing "$http_x_forwarded_for"), with `"` and `\` escaped by nginx.
@@ -249,7 +250,10 @@ fn rx(pattern: &str) -> Regex {
 
 #[derive(Debug)]
 enum Kind {
-    Sshd { regex: &'static Regex, scan: bool },
+    Sshd {
+        regex: &'static Regex,
+        scan: Vec<Regex>,
+    },
     NginxAccess(WebOpts),
     NginxLimitReq,
     Caddy(WebOpts),
@@ -267,7 +271,7 @@ impl Matcher {
         Matcher {
             kind: Kind::Sshd {
                 regex: if journal { &SSHD_JOURNAL } else { &SSHD },
-                scan,
+                scan: if scan { sshd_scan(journal) } else { Vec::new() },
             },
         }
     }
@@ -308,7 +312,7 @@ impl Matcher {
 
     pub fn scan(&self, line: &[u8]) -> Scan {
         match &self.kind {
-            Kind::Sshd { regex, scan } => sshd(regex, *scan, line),
+            Kind::Sshd { regex, scan } => sshd(regex, scan, line),
             Kind::NginxAccess(web) => access(web, line),
             Kind::NginxLimitReq => LIMIT_REQ
                 .captures(line)
@@ -352,7 +356,7 @@ fn captured_ip(caps: &regex::bytes::Captures<'_>, name: &str) -> Option<IpAddr> 
         .and_then(|text| IpAddr::from_str(text.trim()).ok())
 }
 
-fn sshd(regex: &Regex, scan: bool, line: &[u8]) -> Scan {
+fn sshd(regex: &Regex, scan: &[Regex], line: &[u8]) -> Scan {
     let hit = |regex: &Regex| {
         regex
             .captures(line)
@@ -362,14 +366,7 @@ fn sshd(regex: &Regex, scan: bool, line: &[u8]) -> Scan {
     if let Some(hit) = hit(regex) {
         return hit;
     }
-    if scan {
-        for extra in [&SSHD_SCAN_MAX, &SSHD_SCAN_CLOSED, &SSHD_SCAN_INVALID] {
-            if let Some(hit) = hit(extra) {
-                return hit;
-            }
-        }
-    }
-    Scan::Miss
+    scan.iter().find_map(hit).unwrap_or(Scan::Miss)
 }
 
 fn access(web: &WebOpts, line: &[u8]) -> Scan {
@@ -658,6 +655,21 @@ mod tests {
         assert_eq!(
             hit(file.scan(b"Dec 05 01:44:42 host sshd-session[1]: Invalid user admin from 203.0.113.5 port 5555")),
             Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        // The scan lines are anchored too: another daemon quoting sshd text never counts.
+        assert_eq!(
+            file.scan(b"Dec 05 01:44:42 host sudo: alice : TTY=pts/0 ; COMMAND=/bin/echo Invalid user x from 6.6.6.6 port 1"),
+            Scan::Miss
+        );
+        assert_eq!(
+            file.scan(
+                b"Dec 05 01:44:42 host evil[123]: sshd[1]: Invalid user x from 6.6.6.6 port 1"
+            ),
+            Scan::Miss
+        );
+        assert_eq!(
+            Matcher::sshd(true, true).scan(b"pam: Invalid user x from 6.6.6.6 port 1"),
+            Scan::Miss
         );
         let file = Matcher::sshd(false, false);
         assert_eq!(hit(file.scan(b"Jan  5 10:00:00 host sshd[123]: Failed password for root from 203.0.113.5 port 5555 ssh2")), Some((ip("203.0.113.5").unwrap(), 1)));

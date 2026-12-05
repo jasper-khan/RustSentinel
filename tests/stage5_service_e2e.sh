@@ -11,9 +11,11 @@ H="$ROOT/tests/netns_harness.sh"
 eval "$($H env)"
 eval "$($H lib)"
 [ -x "$BIN" ] || { echo "stage5: $BIN is not executable (cargo build --release first)" >&2; exit 2; }
+drill_guard
+drill_claim
 ip netns list | awk '{print $1}' | grep -qx "$SUT" || "$H" up
 
-# Replace whatever an earlier run left, so the drill starts from a known state.
+# Replace whatever an earlier drill run left, so the drill starts from a known state.
 systemctl stop rustban 2>/dev/null
 systemctl reset-failed rustban 2>/dev/null
 rm -f /var/lib/rustban/state.json
