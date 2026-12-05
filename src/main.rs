@@ -339,8 +339,12 @@ fn dry_run(opts: &Opts, jail: &str, file: &Path) -> ExitCode {
         }
     };
     let (mut lines, mut hits, mut skipped, mut malformed, mut undated) = (0, 0, 0, 0, 0);
-    let (mut addresses, mut tracker, mut would_ban) =
-        (BTreeMap::new(), Tracker::default(), Vec::new());
+    let (mut addresses, mut skipped_addresses, mut tracker, mut would_ban) = (
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Tracker::default(),
+        Vec::new(),
+    );
     let mut clock = 0;
     for line in sample
         .split(b'\n')
@@ -359,8 +363,11 @@ fn dry_run(opts: &Opts, jail: &str, file: &Path) -> ExitCode {
                 hits += 1;
                 if cfg.is_ignored(hit.ip) {
                     skipped += 1;
+                    if let Some(key) = Key::fold(hit.ip, cfg.ipv6_prefix) {
+                        *skipped_addresses.entry(key).or_insert(0) += 1;
+                    }
                 } else if let Some(key) = Key::fold(hit.ip, cfg.ipv6_prefix) {
-                    addresses.insert(key, ());
+                    *addresses.entry(key).or_insert(0) += 1;
                     if let Some(score) = tracker.record(
                         &jail.name,
                         jail.window_ms,
@@ -394,6 +401,18 @@ fn dry_run(opts: &Opts, jail: &str, file: &Path) -> ExitCode {
         "sample: {lines} line(s), {hits} hit(s) from {} address(es), {skipped} skipped by the whitelist, {malformed} without the preset's shape",
         addresses.len()
     );
+    if !addresses.is_empty() {
+        let _ = writeln!(out, "addresses:");
+        for (key, count) in &addresses {
+            let _ = writeln!(out, "  {:<40} {count} hit(s)", key.text());
+        }
+    }
+    if !skipped_addresses.is_empty() {
+        let _ = writeln!(out, "whitelisted addresses (skipped):");
+        for (key, count) in &skipped_addresses {
+            let _ = writeln!(out, "  {:<40} {count} hit(s)", key.text());
+        }
+    }
     let mut banned: Vec<Key> = would_ban.iter().map(|(key, _, _)| *key).collect();
     banned.sort_unstable();
     banned.dedup();

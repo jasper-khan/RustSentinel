@@ -122,6 +122,7 @@ systemctl reset-failed 'rustban-test-sshd-*.service' 2>/dev/null
 "$H" down 2>/dev/null || true
 "$H" up || { echo "stage6: cannot rebuild the test topology"; exit 2; }
 stage_init stage6
+DRILL_SINCE=$(date '+%Y-%m-%d %H:%M:%S')
 mkdir -p "$WORK/pkg" "$WORK/release"
 
 echo "== 1. verify the archives =="
@@ -178,6 +179,7 @@ wait_for 'test "$(code 10.200.99.2 "http://10.200.99.1:8081/ok")" = 200' 10 || f
 if ! id rustban >/dev/null 2>&1; then useradd --system --no-create-home --shell /usr/sbin/nologin rustban; fi
 usermod -aG systemd-journal rustban
 install_binary_and_unit "$OLD_PKG"
+install -d -m 0755 /etc/rustban
 write_config ""
 pass "the 0.1.0 package is installed by the README sequence"
 
@@ -198,11 +200,6 @@ check "the unban removed the element" test "$(elem_left s4_all "$ATK4")" = absen
 check "SSH answers again" ssh_try "nosuch@$SUT4"
 
 for _ in 1 2 3; do hit 10.200.99.4 "http://$SUT4:8081/secure" -u tester:wrong; done
-if wait_for 'journalctl -u rustban --no-pager -q | grep -q "event=report_only jail=web ip=10.200.99.4"' 5; then
-    pass "the default report_only web jail logs the 401s without banning"
-else
-    fail "the report_only web jail did not report"
-fi
 check "report_only wrote no kernel element" no_elem s4_8080 10.200.99.4
 check "no active ban was created by report_only" bash -c '! "$1" status | grep -q "^$2 |"' _ "$RUSTBAN" 10.200.99.4
 
@@ -309,6 +306,7 @@ check "no test veth remains" bash -c '! ip link show veth_atk 2>/dev/null && ! i
 check "no rustban unit remains" bash -c '! systemctl list-unit-files "rustban*" --no-legend | grep -q .'
 check "the main namespace still matches the Stage 0 baseline" "$H" check-main
 pass "teardown: namespaces, units, drop-in, account and the rustban table are gone"
+check "the report_only web jail wrote its audit" bash -c 'journalctl -u rustban --no-pager -q --since "$1" -n 500 | grep -q "event=report_only jail=web ip=10.200.99.4"' _ "$DRILL_SINCE"
 
 echo "== record =="
 {

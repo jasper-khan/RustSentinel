@@ -262,6 +262,18 @@ check "the file descriptor count did not grow across refused reloads" between $(
 
 echo "== 2. a valid reload updates the kernel allow list and keeps bans =="
 write_allow
+# First the nft failure path: the file is valid, but nft refuses the new allow set.
+touch "$REFUSES"
+if rb reload >"$WORK/reload.out" 2>&1; then
+    fail "a reload reported success although nft refused it"
+else
+    pass "a reload whose nft update is refused exits non-zero"
+fi
+check "the error says nft refused the new configuration" grep -q "nft refused the new configuration" "$WORK/reload.out"
+check "the old configuration kept the allow set without $A" test "$(elem_left allow_v4 "$A")" = absent
+check "the old ban is still enforced after the refused nft update" blocked "nosuch@$SUT4"
+check "the process survived the refused nft update" test "$(rb_pid)" = "$PID"
+rm "$REFUSES"
 rb reload >"$WORK/reload.out" 2>&1 || fail "the allow-list reload was refused"
 check "the reload reports success" grep -q "reloaded: 2 jail(s), 2 followed" "$WORK/reload.out"
 check "the kernel allow set now holds $A" test "$(elem_left allow_v4 "$A")" = permanent

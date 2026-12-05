@@ -32,6 +32,9 @@ ban_time = "10m"
 # The n-th ban of the same address lasts ban_time * factor, up to ban_time_max.
 ban_time_factor = 2.0
 ban_time_max = "7d"
+#
+# Sample that hits:    Dec  5 03:00:00 host sshd-session[1]: Failed password for invalid user x from 203.0.113.9 port 1 ssh2
+# Sample that misses:  Dec  5 03:00:00 host sshd-session[1]: Accepted password for admin from 203.0.113.9 port 2 ssh2
 
 # A file source works too; the preset reads the syslog-style lines of auth.log:
 #   Dec  5 03:00:00 host sshd-session[1]: Failed password for invalid user x from 203.0.113.9 port 1 ssh2
@@ -73,7 +76,8 @@ ban_time = "10m"
 # Nginx rate limiting. Every "limiting requests ... client: ADDR" line in the error log
 # counts once.
 #
-# Sample: 2026/12/05 03:00:00 [error] 1#0: *1 limiting requests, excess: 5.000 by zone "one", client: 203.0.113.9, server: _, request: "GET / HTTP/1.1", host: "example"
+# Sample that hits:   2026/12/05 03:00:00 [error] 1#0: *1 limiting requests, excess: 5.000 by zone "one", client: 203.0.113.9, server: _, request: "GET / HTTP/1.1", host: "example"
+# Sample that misses: 2026/12/05 03:00:00 [error] 1#0: *9 open() "/var/www/missing" failed (2: No such file or directory), client: 203.0.113.9, server: _, request: "GET /missing HTTP/1.1", host: "example"
 [jail.nginx_flood]
 enabled = false
 preset = "nginx_limit_req"
@@ -105,7 +109,8 @@ ban_time = "10m"
 # Anything else: named rules, each with a required (?P<ip>...) capture, an optional weight
 # (1 by default) and the jail's shared window/threshold.
 #
-# Sample: 2026/12/05 03:00:00 203.0.113.9 login failed for user admin
+# Sample that hits:   2026/12/05 03:00:00 203.0.113.9 login failed for user admin
+# Sample that misses: 2026/12/05 03:00:00 203.0.113.9 login ok for user admin
 [jail.app_auth]
 enabled = false
 preset = "custom"

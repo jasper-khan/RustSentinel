@@ -489,7 +489,9 @@ if runuser -u user -- "$BIN" test -c "$CFG" --jail web --nft /nonexistent/never 
 else
     fail "offline test failed"; cat "$WORK/offline.out"
 fi
-check "one address crosses the threshold, the spread-out one does not" bash -c 'grep -q "would ban 1 time(s), 1 address(es)" "$1" && grep -q "203.0.113.9" "$1" && ! grep -q "198.51.100.7" "$1"' _ "$WORK/offline.out"
+check "one address crosses the threshold, the spread-out one does not" bash -c 'grep -q "would ban 1 time(s), 1 address(es)" "$1" && grep -q "^  203\.0\.113\.9 .*(score " "$1" && ! grep -q "^  198\.51\.100\.7 .*(score " "$1"' _ "$WORK/offline.out"
+check "the extracted addresses are listed with their hit counts" grep -Eq "^  203\.0\.113\.9 +3 hit\(s\)$" "$WORK/offline.out"
+check "the whitelisted address is listed as skipped" grep -Eq "^  10\.200\.99\.10 +1 hit\(s\)$" "$WORK/offline.out"
 check "the whitelisted address is counted as skipped" grep -q "1 skipped by the whitelist" "$WORK/offline.out"
 
 cat >"$WORK/client-sample.log" <<'EOF'
