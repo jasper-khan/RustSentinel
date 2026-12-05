@@ -58,15 +58,38 @@ sudo tests/stage4_bench_chaos.sh
 
 ## Install
 
-Create the service account and the directories:
+A release tarball contains the binary, the unit, the example configuration and the docs:
+
+```
+rustban-<version>-x86_64-unknown-linux-gnu/
+  rustban
+  rustban.service
+  example.toml
+  README.md
+  CHANGELOG.md
+```
+
+Verify it first:
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf rustban-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd rustban-<version>-x86_64-unknown-linux-gnu
+./rustban --version
+```
+
+Then create the service account and install the files:
 
 ```sh
 useradd --system --no-create-home --shell /usr/sbin/nologin rustban
 install -D -m 0755 rustban /usr/local/sbin/rustban
-install -D -m 0755 deploy/rustban.service /etc/systemd/system/rustban.service
+install -D -m 0755 rustban.service /etc/systemd/system/rustban.service
 install -d -m 0755 /etc/rustban
-install -m 0644 configs/example.toml /etc/rustban/config.toml
+install -m 0644 example.toml /etc/rustban/config.toml
 ```
+
+From a source checkout the same steps use `target/release/rustban`, `deploy/rustban.service`
+and `configs/example.toml`.
 
 The unit lets systemd create and own the writable paths: `/var/lib/rustban` (state,
 `0700`) and `/run/rustban` (control socket, `0750`). It runs as `rustban` with only
@@ -214,6 +237,141 @@ list and rule layout, and only then swaps the configuration. On any failure the 
 configuration keeps running; the command exits non-zero with the reason. Active bans are
 kept. Removed jails stop their readers; added jails start them; a source that stays keeps
 its thread and gets the new matcher.
+
+## Examples
+
+SSH with the defaults that matter (a minimal starting point):
+
+```toml
+[jail.sshd]
+enabled = true
+preset = "sshd"
+journal = "ssh.service"
+mode = "enforce"
+scope = "all"
+window = "10m"
+threshold = 5
+ban_time = "10m"
+ban_time_factor = 2.0
+ban_time_max = "7d"
+```
+
+Nginx access log, report first, then enforce the public port:
+
+```toml
+[jail.nginx]
+enabled = true
+preset = "nginx_access"
+log = "/var/log/nginx/access.log"
+mode = "report_only"        # switch to "enforce" after checking the address field
+ports = [80, 443]
+window = "1m"
+threshold = 10
+ban_time = "10m"
+# address = "client_ip"     # only behind a trusted proxy that overwrites X-Forwarded-For
+```
+
+Nginx rate-limit rejections:
+
+```toml
+[jail.nginx_flood]
+enabled = true
+preset = "nginx_limit_req"
+log = "/var/log/nginx/error.log"
+mode = "enforce"
+ports = [80, 443]
+window = "1m"
+threshold = 30
+ban_time = "10m"
+```
+
+Caddy JSON access log:
+
+```toml
+[jail.caddy]
+enabled = true
+preset = "caddy"
+log = "/var/log/caddy/access.log"
+mode = "enforce"
+ports = [443]
+window = "1m"
+threshold = 10
+ban_time = "10m"
+# hosts = ["example.com"]
+```
+
+Behind a CDN keep it reporting only: the origin sees the CDN edge, not the client.
+
+```toml
+[jail.cdn_edge]
+enabled = true
+preset = "nginx_access"
+log = "/var/log/nginx/access.log"
+address = "client_ip"
+mode = "report_only"
+ports = [443]
+window = "1m"
+threshold = 20
+ban_time = "1h"
+```
+
+A custom rule. The named `(?P<ip>...)` capture is required; each rule has a weight:
+
+```toml
+[jail.app_auth]
+enabled = true
+preset = "custom"
+log = "/var/log/myapp/auth.log"
+mode = "enforce"
+ports = [8443]
+window = "5m"
+threshold = 5
+ban_time = "30m"
+
+[[jail.app_auth.rules]]
+pattern = '(?P<ip>[0-9A-Fa-f:.]+) login failed'
+weight = 1
+```
+
+IPv6 is handled by the same jails; an address bans as its /64 by default:
+
+```toml
+ipv6_prefix = 64
+ignore_ips = ["fd00::/8"]
+```
+
+Manual operations while the daemon runs or while it is stopped:
+
+```sh
+rustban ban 198.51.100.7 1h
+rustban ban 198.51.100.7 permanent
+rustban status
+rustban unban 198.51.100.7
+```
+
+## Upgrade and rollback
+
+The package ships only the binary, the unit, the example configuration and the docs. An
+upgrade therefore never touches `/etc/rustban/config.toml` or `/var/lib/rustban`:
+
+```sh
+systemctl stop rustban
+cp /etc/rustban/config.toml /var/lib/rustban/config.toml.bak
+cp /var/lib/rustban/state.json /var/lib/rustban/state.json.bak
+tar xzf rustban-<new-version>-x86_64-unknown-linux-gnu.tar.gz
+install -m 0755 rustban-<new-version>-x86_64-unknown-linux-gnu/rustban /usr/local/sbin/rustban
+install -m 0755 rustban-<new-version>-x86_64-unknown-linux-gnu/rustban.service /etc/systemd/system/rustban.service
+systemctl daemon-reload
+rustban check -c /etc/rustban/config.toml
+systemctl start rustban
+```
+
+Bans are restored from the state: a timed ban keeps its original end and a permanent ban
+stays permanent. If the new version reports the state as incompatible, stop, restore the
+backups and reinstall the previous package; the state file format is listed in its `format`
+field and a mismatched file is refused rather than rewritten.
+
+Rollback is the same sequence with the previous tarball.
 
 ## Troubleshooting
 
