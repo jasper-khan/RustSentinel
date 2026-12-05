@@ -81,11 +81,13 @@ install -D -m 0644 "$pkg/rustban.service" "$UNIT"
 systemctl daemon-reload
 systemctl enable --now rustban
 
-for _ in $(seq 1 20); do
-    systemctl is-active --quiet rustban && break
+# Wait for the control socket: systemd reports "active" before the daemon has built
+# the kernel table and opened the socket.
+for _ in $(seq 1 50); do
+    "$BIN" status 2>/dev/null | grep -q '^daemon=running' && break
     sleep 0.2
 done
-if ! systemctl is-active --quiet rustban; then
+if ! systemctl is-active --quiet rustban || ! "$BIN" status 2>/dev/null | grep -q '^daemon=running'; then
     journalctl -u rustban -n 30 --no-pager || true
     die "rustban did not stay running"
 fi
