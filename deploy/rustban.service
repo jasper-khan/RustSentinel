@@ -1,0 +1,47 @@
+[Unit]
+Description=rustban brute-force ban daemon (nftables)
+Documentation=file:/usr/local/share/doc/rustban/README.md
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+User=rustban
+Group=rustban
+# Read the journal as the service user; without it journalctl sees only the user's own entries.
+SupplementaryGroups=systemd-journal
+
+ExecStart=/usr/local/sbin/rustban run -c /etc/rustban/config.toml
+ExecReload=/usr/local/sbin/rustban reload
+Restart=on-failure
+RestartSec=2s
+
+# The daemon writes only its state file and its control socket.
+RuntimeDirectory=rustban
+RuntimeDirectoryMode=0750
+StateDirectory=rustban
+StateDirectoryMode=0700
+UMask=0077
+
+# The whole privilege model: one non-root account and CAP_NET_ADMIN, nothing else.
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -51,9 +51,10 @@ file_fail() {
             "$(date -u '+%b %e %H:%M:%S')" "$ip" "$i" >>"$WORK/auth.log"
     done
 }
+elem_present() { local v; v=$(elem_left "$1" "$2"); [ -n "$v" ] && [ "$v" != absent ]; }
 wait_elem() {
     local set=$1 ip=$2 limit=${3:-3}
-    wait_for "test \"\$(elem_left $set $ip)\" != absent" "$limit"
+    wait_for "elem_present $set $ip" "$limit"
 }
 
 write_base() {

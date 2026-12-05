@@ -24,9 +24,10 @@ status_says() { rb status | grep -q -- "$1"; }
 status_lacks() { ! rb status | grep -q "^$1 |"; }
 blocked() { ! ssh_try "$@"; }
 count_log() { grep -c -- "$1" "$DAEMON_LOG" 2>/dev/null || true; }
+elem_present() { local v; v=$(elem_left "$1" "$2"); [ -n "$v" ] && [ "$v" != absent ]; }
 wait_elem() {
     local set=$1 ip=$2 limit=${3:-3}
-    wait_for "test \"\$(elem_left $set $ip)\" != absent" "$limit"
+    wait_for "elem_present $set $ip" "$limit"
 }
 vm_key() { awk -v k="$2" '$1 == k":" { print $2 }' "/proc/$1/status"; }
 

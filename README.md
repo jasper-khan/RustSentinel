@@ -1,0 +1,275 @@
+# rustban
+
+Brute-force protection for one Linux host: a single Rust binary that watches log files
+and the systemd journal, and bans offending addresses in nftables. It enforces at layer 3
+(prerouting, before DNAT), so a ban on a published port stops the packets before they are
+forwarded or translated.
+
+- one process is the only writer: the daemon, or a CLI command that takes the same lock
+  while the daemon is stopped;
+- the state file is written (fsync, atomic rename) before nft is changed, so a crash never
+  leaves an acknowledged ban only in memory;
+- every few seconds the daemon compares the kernel with the state and repairs exactly what
+  differs: a deleted table, a deleted chain, a missing set, an element either way. It does
+  not rebuild on unrelated errors;
+- reloads are validated first: a broken configuration, an unreadable source or an nft
+  refusal leaves the previous configuration running;
+- a ban is scoped to all ports or to the entry ports you list (the ports as they arrive,
+  before DNAT); IPv6 bans fold to a /64 by default;
+- bans back off exponentially per address and jail, and recidivism survives restarts.
+
+The state file is authoritative. The kernel is repaired to match it, never the other way
+round, so a hand-deleted table cannot resurrect an expired ban.
+
+## Requirements
+
+- Linux with nftables 1.x (the `nft` binary), systemd and journald.
+- A user with `CAP_NET_ADMIN` for the daemon; the flags and sets are created in the host
+  network namespace (or in whatever namespace the service is bound to).
+- Read access to the log sources. Journal sources need membership in `systemd-journal`
+  (or equivalent read access). File sources must be regular files; FIFOs are refused.
+- For building: a stable Rust toolchain and `cargo` (the crate is edition 2021, no unsafe).
+
+## Build and verify
+
+```sh
+cargo fmt --check
+cargo build --locked --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+stat -c%s target/release/rustban     # about 2.7 MiB, stripped
+```
+
+The repository's `tests/` scripts are the acceptance suite. They build three network
+namespaces (`ns_atk`, `ns_sut`, `ns_dst`) and run real clients, sshd, nginx and Caddy; the
+host's main namespace is never touched. `tests/check_env.sh` probes the nftables semantics
+the daemon relies on. Run them as root from the repository root:
+
+```sh
+sudo tests/check_env.sh
+sudo tests/stage1_ssh_e2e.sh
+sudo tests/stage2_web_dnat_e2e.sh
+sudo tests/stage3_ops_e2e.sh
+sudo tests/stage4_bench_chaos.sh
+```
+
+`stage5_service_e2e.sh` installs the systemd unit on the test machine and binds it to
+`ns_sut` with a drop-in; it leaves the service running for the release drill.
+
+## Install
+
+Create the service account and the directories:
+
+```sh
+useradd --system --no-create-home --shell /usr/sbin/nologin rustban
+install -D -m 0755 rustban /usr/local/sbin/rustban
+install -D -m 0755 deploy/rustban.service /etc/systemd/system/rustban.service
+install -d -m 0755 /etc/rustban
+install -m 0644 configs/example.toml /etc/rustban/config.toml
+```
+
+The unit lets systemd create and own the writable paths: `/var/lib/rustban` (state,
+`0700`) and `/run/rustban` (control socket, `0750`). It runs as `rustban` with only
+`CAP_NET_ADMIN`, `NoNewPrivileges=yes`, no address family except `AF_NETLINK` and
+`AF_UNIX`, and a read-only filesystem except those two directories.
+
+Edit `/etc/rustban/config.toml`, then validate it before starting:
+
+```sh
+rustban check -c /etc/rustban/config.toml
+```
+
+`check` prints every jail with its source, mode, ports, window and threshold, and fails if an
+enabled file source cannot be read. Only enable jails for logs that exist on this host.
+
+Start and inspect:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now rustban
+systemctl status rustban
+journalctl -u rustban -f
+rustban status
+```
+
+The daemon writes one audit line per event to stderr (which systemd sends to the journal):
+
+```
+2026-12-05T03:00:00.123Z rustban[1234] info event=ban jail=sshd ip=203.0.113.9 score=5 strikes=1 duration=10m00s until=2026-12-05T03:10:00.123Z
+```
+
+The control socket lives at `/run/rustban/control.sock`; the CLI finds it by default. Only
+members of the service group (and root) can use it.
+
+## Configuration
+
+The full schema and one sample line per preset are in
+[`configs/example.toml`](configs/example.toml). A jail is one log source with one rule set.
+Everything that decides a ban must be explicit: there are no defaults for `window`,
+`threshold`, `ban_time`, `mode` or the scope.
+
+Top level:
+
+| key | default | meaning |
+| --- | --- | --- |
+| `reconcile_interval_secs` | `60` | how often the kernel is compared with the state |
+| `ignore_ips` | `[]` | addresses/networks that are never banned; installed as the kernel `allow_v4`/`allow_v6` sets |
+| `max_bans` | `10000` | active bans at once; the ban closest to its end makes room, permanent bans never do |
+| `recidivism_retention` | `7d` | how long a past ban keeps counting towards the back-off |
+| `recidivism_capacity` | `10000` | remembered past offenders |
+| `ipv6_prefix` | `64` | an IPv6 address bans as its /`N` |
+
+Loopback is always allowed and cannot be removed. An address with unspecified, loopback,
+multicast or broadcast semantics is refused even through `rustban ban`.
+
+Each `[jail.<name>]`:
+
+| key | required | meaning |
+| --- | --- | --- |
+| `preset` | yes | `sshd`, `nginx_access`, `nginx_limit_req`, `caddy` or `custom` |
+| `log` or `journal` | one | a regular file, or a systemd unit name |
+| `window`, `threshold`, `ban_time` | yes | sliding window, weighted score to ban, first ban duration |
+| `mode` | web: `report_only` | `report_only` logs matches only; `enforce` bans. `sshd` defaults to `enforce` |
+| `scope` or `ports` | one | `scope = "all"`, or `ports = [8080, 443]` for TCP entry ports |
+| `ban_time_factor`, `ban_time_max` | no | exponential back-off, default `2.0` / `7d` |
+| `track_capacity` | no | addresses scored per jail, default 10000 |
+| `address` | web only, `remote_ip` | `remote_ip` or `client_ip` (see below) |
+| `status_weight`, `path_weight` | web only | HTTP status and URI fragments that score; 404 is off by default |
+| `hosts` | Caddy only | only these `Host` values belong to the jail |
+| `[[jail.<name>.rules]]` | custom | `pattern` with a required `(?P<ip>...)`, and `weight` |
+
+The presets read:
+
+- `sshd`: `sshd`, `sshd-session` and `sshd-auth` lines of `Failed ... from ADDR` (journald
+  or a syslog-format file). With a journal source the trusted `_SYSTEMD_UNIT` field selects
+  the unit.
+- `nginx_access`: the combined format plus a trailing `"$http_x_forwarded_for"`; 401/403
+  score one, `.env` and `.git` in the path score 20, ordinary 404 scores nothing.
+- `nginx_limit_req`: `limiting requests ... client: ADDR` lines from the error log.
+- `caddy`: JSON access records; `request.remote_ip` by default, `request.client_ip` when
+  Caddy is behind a trusted proxy that sets it.
+- `custom`: named byte regexes over the line.
+
+`rustban test -c FILE --jail NAME SAMPLE` replays a sample through the same matcher and
+scorer: it needs no root and never touches nft. If a line has no timestamp the preset can
+read, the output says the time-based result is unverified and spaces those lines one second
+apart. Use it to check a new log format or a weight change before enabling a jail.
+
+### Addresses, proxies and CDNs
+
+A ban is by address. For web logs the address the log names is the important part:
+
+- `remote_ip` is the peer of the connection. On a directly exposed server that is the
+  client. Behind a reverse proxy, a load balancer, a NAT or a CDN it is the middlebox:
+  banning it bans every client behind it. This is why web jails default to `report_only`.
+- `client_ip` is what the proxy wrote (`client_ip`, or the first `X-Forwarded-For` hop).
+  It is only trustworthy when the proxy overwrites the header (`proxy_set_header
+  X-Forwarded-For $remote_addr`; Caddy `trusted_proxies`), and when untrusted clients
+  cannot reach the origin directly. Otherwise a client chooses which address gets banned.
+- At the origin of a CDN the logged peer is usually the CDN edge; no origin log names the
+  real client. Keep `report_only` there, or use the CDN's own rate limits.
+
+Caddy 2.6 (Debian 13) has no `trusted_proxies` option and does not write
+`request.client_ip`; use `remote_ip` there, or upgrade Caddy.
+
+### Entry ports and DNAT
+
+`ports` are matched in `prerouting` at priority `-110`, before the NAT chain at `-100`.
+List the port clients connect to, not the container's port after translation:
+
+```toml
+[jail.web]
+ports = [8080]          # clients reach 10.0.0.1:8080, DNAT sends it to 10.0.0.2:80
+```
+
+A ban on `ports = [8080]` drops only TCP to 8080. SSH on 2222 and another web port on 8081
+stay reachable; a `scope = "all"` ban drops every protocol and port for that address.
+
+### Rotation
+
+Both rename+create (`mv access.log access.log.1`) and copytruncate (`truncate -s 0`) are
+followed. With copytruncate, every line written between the copy and the truncate is lost;
+prefer rename+create. No line longer than 32 KiB is scored: a 1 MiB line is skipped whole,
+even if its beginning or end looks like a valid record.
+
+## Operations
+
+```sh
+rustban status                 # active bans, scope, strikes, remaining; state vs kernel differences
+rustban ban 203.0.113.9 1h     # manual ban; `permanent` instead of a duration
+rustban unban 203.0.113.9      # every source of that address
+rustban unban 203.0.113.9 --jail sshd
+rustban reload                 # synchronous, validated; non-zero on error
+kill -HUP "$(systemctl show -p MainPID --value rustban)"   # the same, audited
+rustban test -c CFG --jail NAME SAMPLE
+rustban check -c CFG
+```
+
+The daemon holds the writer lock. If it is stopped, `ban`/`unban` take the lock, update the
+state and the kernel, and exit; a daemon started while such a command runs waits and then
+finds both sides in agreement. `status` never takes the lock and never delays a start.
+
+`reload` parses and checks the new file, opens every new source, updates the kernel allow
+list and rule layout, and only then swaps the configuration. On any failure the old
+configuration keeps running; the command exits non-zero with the reason. Active bans are
+kept. Removed jails stop their readers; added jails start them; a source that stays keeps
+its thread and gets the new matcher.
+
+## Troubleshooting
+
+**The daemon starts but no journal bans.** The service user cannot read the test unit's
+journal. Check `journalctl -u sshd -n 1` as the service user, and give it
+`SupplementaryGroups=systemd-journal` (the shipped unit does). The audit log then shows
+`event=source` problems; a journal source that keeps dying is retried with a 1s→30s
+back-off.
+
+**`rustban status` says the socket cannot be reached.** The daemon is down or still
+starting, or the caller is neither root nor in the service group. The socket is
+`/run/rustban/control.sock`, mode `0660`. Check `systemctl status rustban` and
+`journalctl -u rustban`.
+
+**Web jail only reports.** That is the default. `mode = "enforce"` is a deliberate
+decision about what the address field means; see the proxy section above.
+
+**nft failures.** `status` lists the elements the state wants but the kernel lacks (or the
+reverse), and the audit log has `event=nft_failed`/`event=reconcile_failed` with nft's own
+error. A permission error is reported, not papered over with a rebuild. The next reconcile
+(or the 500 ms retry) converges once nft works.
+
+**The state file is damaged.** The daemon refuses to write (`state=degraded` in `status`);
+the kernel is left alone. Stop the service, keep a copy of the damaged file for inspection,
+and restore a backup, or start from an empty state:
+
+```sh
+systemctl stop rustban
+mv /var/lib/rustban/state.json /var/lib/rustban/state.json.damaged
+systemctl start rustban
+```
+
+With an empty state the kernel table is treated as leftovers and removed; re-create the
+bans you still need (permanent manual bans are not stored anywhere else). The state is
+replaced atomically, so a killed process leaves either the old or the new file, never a
+half-written one.
+
+**Uninstall / stop for good.**
+
+```sh
+systemctl disable --now rustban
+nft delete table inet rustban      # stop drops; the state file stays for reference
+rm /etc/systemd/system/rustban.service /usr/local/sbin/rustban
+# keep or delete /etc/rustban and /var/lib/rustban yourself
+```
+
+Stopping the service leaves the table and its bans in the kernel. Delete the table to lift
+them; the state file (including permanent bans) remains for a later start.
+
+## Security notes
+
+- The daemon runs as an unprivileged user with `CAP_NET_ADMIN` only; it cannot read files
+  the user cannot, cannot open network connections, and cannot execute writable memory.
+- Configuration text never reaches nft: jail names are validated and kernel set names are
+  derived from the scope (`s4_8080`, `s6_all`, ...), so a jail name cannot inject rules.
+- Log lines are treated as bytes; a URI or user agent cannot substitute an address field,
+  and no regex backtracks catastrophically.
+- Whitelisted networks (`ignore_ips`, loopback) are enforced in user space and with kernel
+  `return` rules before any drop rule, so a forced set element cannot block them.
