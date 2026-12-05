@@ -1066,6 +1066,32 @@ impl Engine {
         if !unreadable.is_empty() {
             return Err(unreadable.join("\n"));
         }
+        let tx = self.tx.clone().ok_or("this rustban does not follow logs")?;
+        // Start every new source first: a refused source has to leave the old
+        // configuration (and its kernel state) exactly as it was.
+        let mut started = Vec::new();
+        for jail in cfg.jails.iter().filter(|jail| jail.enabled) {
+            let kept = self
+                .sources
+                .iter()
+                .any(|handle| handle.jail == jail.name && handle.source == jail.source);
+            if kept {
+                continue;
+            }
+            match SourceHandle::start(jail, tx.clone()) {
+                Ok(handle) => started.push(handle),
+                Err(e) => {
+                    for handle in started.drain(..) {
+                        handle.stop();
+                    }
+                    return Err(format!(
+                        "jail '{}': cannot follow {}: {e}; the previous configuration stays in effect",
+                        jail.name,
+                        jail.source.label()
+                    ));
+                }
+            }
+        }
         if self.degraded.is_none() {
             let mut scopes = cfg.enforced_scopes();
             scopes.extend(
@@ -1080,7 +1106,12 @@ impl Engine {
             let view = match self.fw.list(&scopes) {
                 Ok(Kernel::Present(view)) => view,
                 Ok(Kernel::Missing) => TableView::default(),
-                Err(e) => return Err(format!("the kernel could not be read, the previous configuration stays in effect ({e})")),
+                Err(e) => {
+                    for handle in started.drain(..) {
+                        handle.stop();
+                    }
+                    return Err(format!("the kernel could not be read, the previous configuration stays in effect ({e})"));
+                }
             };
             if let Err(e) = self.fw.apply(&converge_script(
                 &scopes,
@@ -1089,11 +1120,13 @@ impl Engine {
                 (&allow.0, &allow.1),
                 now_ms(),
             )) {
+                for handle in started.drain(..) {
+                    handle.stop();
+                }
                 return Err(format!("nft refused the new configuration, which was not applied; the previous one stays in effect ({e})"));
             }
             self.believed = Some(by_name(&scopes, &desired));
         }
-        let tx = self.tx.clone().ok_or("this rustban does not follow logs")?;
         let mut kept = Vec::new();
         for handle in self.sources.drain(..) {
             match cfg
@@ -1111,6 +1144,7 @@ impl Engine {
                 None => handle.stop(),
             }
         }
+        kept.extend(started);
         self.sources = kept;
         for old in &self.cfg.jails {
             if cfg.jail(&old.name).is_none() {
@@ -1118,36 +1152,16 @@ impl Engine {
             }
         }
         self.cfg = cfg;
-        let mut problems = Vec::new();
-        for jail in self.cfg.jails.iter().filter(|jail| jail.enabled) {
-            if !self.sources.iter().any(|handle| handle.jail == jail.name) {
-                match SourceHandle::start(jail, tx.clone()) {
-                    Ok(handle) => self.sources.push(handle),
-                    Err(e) => problems.push(format!(
-                        "jail '{}': cannot follow {}: {e}",
-                        jail.name,
-                        jail.source.label()
-                    )),
-                }
-            }
-        }
         audit!(
             "info",
             "reload",
-            "result" = if problems.is_empty() { "ok" } else { "partial" },
-            "followed" = self.sources.len(),
-            "problems" = problems.len()
+            "result" = "ok",
+            "followed" = self.sources.len()
         );
-        let tail = if problems.is_empty() {
-            String::new()
-        } else {
-            format!("; {}", problems.join("; "))
-        };
         Ok(format!(
-            "reloaded: {} jail(s), {} followed{}",
+            "reloaded: {} jail(s), {} followed",
             self.cfg.jails.len(),
-            self.sources.len(),
-            tail
+            self.sources.len()
         ))
     }
 
