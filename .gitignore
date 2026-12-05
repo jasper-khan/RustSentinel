@@ -2,3 +2,5 @@ target/
 *.log
 runs/
 dist/
+*_REPORT.md
+PLAN_AUDIT_EVIDENCE.txt
