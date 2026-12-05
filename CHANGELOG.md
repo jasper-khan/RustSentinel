@@ -27,8 +27,10 @@ First stable release.
 - systemd unit running as a dedicated non-root account with only `CAP_NET_ADMIN` and
   `AF_NETLINK`/`AF_UNIX`.
 - Acceptance suite: SSH end to end, real nginx/Caddy and DNAT port bans, reload/rotation/
-  cursor operations, a 200,000-line backlog benchmark, 100-round latency, a 500-address
+  cursor operations, a 400,000-line backlog benchmark, 100-round latency, a 500-address
   storm, crash and partial-write recovery.
+- The product, binary, unit, configuration/state paths, control socket, service account
+  and nftables table are all named RustSentinel/`rustsentinel`.
 
 ## 0.1.0 - 2026-12-05
 
