@@ -35,6 +35,12 @@ ban_time_max = "7d"
 #
 # Sample that hits:    Dec  5 03:00:00 host sshd-session[1]: Failed password for invalid user x from 203.0.113.9 port 1 ssh2
 # Sample that misses:  Dec  5 03:00:00 host sshd-session[1]: Accepted password for admin from 203.0.113.9 port 2 ssh2
+#
+# With PasswordAuthentication=no a scanner can leave only pre-authentication lines
+# ("Invalid user ...", "Connection closed by ... [preauth]", "maximum authentication
+# attempts exceeded ..."). Set sshd_scan = true to count those too; it may add one extra
+# hit per connection, so leave it off when Failed password/publickey lines already cover it.
+# sshd_scan = true
 
 # A file source works too; the preset reads the syslog-style lines of auth.log:
 #   Dec  5 03:00:00 host sshd-session[1]: Failed password for invalid user x from 203.0.113.9 port 1 ssh2

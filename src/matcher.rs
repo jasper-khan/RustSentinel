@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use regex::bytes::{Regex, RegexBuilder};
-use serde_json::Value;
+use serde::Deserialize;
 
 use crate::config::{Address, CustomRule, WebOpts};
 use crate::state::{civil_from_days, days_from_civil, now_ms, Ms, DAY, SECOND};
@@ -197,6 +197,24 @@ static SSHD_JOURNAL: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?-u)^Failed [^ ]+ for (?:invalid user )?.+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ ssh2[ \t]*$"#,
     )
 });
+/// The optional syslog prefix and sshd tag, so the same message matches in a file and in
+/// the journal's `MESSAGE` field.
+const SSHD_TAG: &str = r"(?-u)(?:(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^ ]*) [^ ]+ )?sshd(?:-session|-auth)?\[[0-9]+\]: )?";
+static SSHD_SCAN_INVALID: LazyLock<Regex> = LazyLock::new(|| {
+    rx(&format!(
+        "{SSHD_TAG}Invalid user .+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: ssh2)?(?: \\[preauth\\])?[ \t]*$"
+    ))
+});
+static SSHD_SCAN_CLOSED: LazyLock<Regex> = LazyLock::new(|| {
+    rx(&format!(
+        "{SSHD_TAG}Connection closed by (?:authenticating|invalid) user .+? (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: \\[preauth\\])?[ \t]*$"
+    ))
+});
+static SSHD_SCAN_MAX: LazyLock<Regex> = LazyLock::new(|| {
+    rx(&format!(
+        "{SSHD_TAG}(?:error: )?maximum authentication attempts exceeded for .+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+(?: ssh2)?(?: \\[preauth\\])?[ \t]*$"
+    ))
+});
 static LIMIT_REQ: LazyLock<Regex> =
     LazyLock::new(|| rx(r"(?-u)limiting requests,.*? client: (?P<ip>[0-9A-Fa-f.:]+), "));
 // combined (+ an optional trailing "$http_x_forwarded_for"), with `"` and `\` escaped by nginx.
@@ -231,7 +249,7 @@ fn rx(pattern: &str) -> Regex {
 
 #[derive(Debug)]
 enum Kind {
-    Sshd(&'static Regex),
+    Sshd { regex: &'static Regex, scan: bool },
     NginxAccess(WebOpts),
     NginxLimitReq,
     Caddy(WebOpts),
@@ -245,9 +263,12 @@ pub struct Matcher {
 
 impl Matcher {
     /// `journal`: lines are journal MESSAGEs; otherwise they carry a `sshd[pid]:` prefix.
-    pub fn sshd(journal: bool) -> Matcher {
+    pub fn sshd(journal: bool, scan: bool) -> Matcher {
         Matcher {
-            kind: Kind::Sshd(if journal { &SSHD_JOURNAL } else { &SSHD }),
+            kind: Kind::Sshd {
+                regex: if journal { &SSHD_JOURNAL } else { &SSHD },
+                scan,
+            },
         }
     }
 
@@ -287,7 +308,7 @@ impl Matcher {
 
     pub fn scan(&self, line: &[u8]) -> Scan {
         match &self.kind {
-            Kind::Sshd(regex) => sshd(regex, line),
+            Kind::Sshd { regex, scan } => sshd(regex, *scan, line),
             Kind::NginxAccess(web) => access(web, line),
             Kind::NginxLimitReq => LIMIT_REQ
                 .captures(line)
@@ -312,7 +333,7 @@ impl Matcher {
     /// When a sample line was written, as far as the preset's log format tells.
     pub fn sample_time(&self, line: &[u8]) -> Option<Ms> {
         match &self.kind {
-            Kind::Sshd(_) => journal_time(line).or_else(|| syslog_time(line)),
+            Kind::Sshd { .. } => journal_time(line).or_else(|| syslog_time(line)),
             Kind::NginxAccess(_) => access_time(line),
             Kind::NginxLimitReq => error_time(line),
             Kind::Caddy(_) => caddy_time(line),
@@ -331,14 +352,24 @@ fn captured_ip(caps: &regex::bytes::Captures<'_>, name: &str) -> Option<IpAddr> 
         .and_then(|text| IpAddr::from_str(text.trim()).ok())
 }
 
-fn sshd(regex: &Regex, line: &[u8]) -> Scan {
-    match regex
-        .captures(line)
-        .and_then(|caps| captured_ip(&caps, "ip"))
-    {
-        Some(ip) => Scan::Hit(Hit { ip, weight: 1 }),
-        None => Scan::Miss,
+fn sshd(regex: &Regex, scan: bool, line: &[u8]) -> Scan {
+    let hit = |regex: &Regex| {
+        regex
+            .captures(line)
+            .and_then(|caps| captured_ip(&caps, "ip"))
+            .map(|ip| Scan::Hit(Hit { ip, weight: 1 }))
+    };
+    if let Some(hit) = hit(regex) {
+        return hit;
     }
+    if scan {
+        for extra in [&SSHD_SCAN_MAX, &SSHD_SCAN_CLOSED, &SSHD_SCAN_INVALID] {
+            if let Some(hit) = hit(extra) {
+                return hit;
+            }
+        }
+    }
+    Scan::Miss
 }
 
 fn access(web: &WebOpts, line: &[u8]) -> Scan {
@@ -378,18 +409,41 @@ fn access(web: &WebOpts, line: &[u8]) -> Scan {
     }
 }
 
+/// The few Caddy JSON fields a jail reads. Serde skips every other field (headers, timing,
+/// TLS details) without building a document tree for them.
+#[derive(Deserialize)]
+struct CaddyLine {
+    status: Option<u64>,
+    request: CaddyRequest,
+}
+
+#[derive(Deserialize)]
+struct CaddyRequest {
+    remote_ip: Option<String>,
+    client_ip: Option<String>,
+    uri: Option<String>,
+    host: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CaddyTime {
+    ts: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct JournalTime {
+    #[serde(rename = "__REALTIME_TIMESTAMP")]
+    timestamp: Option<String>,
+}
+
 fn caddy(web: &WebOpts, line: &[u8]) -> Scan {
-    let value: Value = match serde_json::from_slice(line) {
-        Ok(value) => value,
+    let entry: CaddyLine = match serde_json::from_slice(line) {
+        Ok(entry) => entry,
         Err(_) => return Scan::Malformed,
     };
-    let request = &value["request"];
-    let field = |name: &str| request[name].as_str();
-    if !request.is_object() {
-        return Scan::Malformed;
-    }
+    let request = entry.request;
     if !web.hosts.is_empty() {
-        match field("host") {
+        match request.host.as_deref() {
             Some(host)
                 if web
                     .hosts
@@ -400,32 +454,31 @@ fn caddy(web: &WebOpts, line: &[u8]) -> Scan {
         }
     }
     let source = match web.address {
-        Address::RemoteIp => "remote_ip",
-        Address::ClientIp => "client_ip",
+        Address::RemoteIp => request.remote_ip.as_deref(),
+        Address::ClientIp => request.client_ip.as_deref(),
     };
-    let Some(ip) = field(source).and_then(|text| IpAddr::from_str(text).ok()) else {
+    let Some(ip) = source.and_then(|text| IpAddr::from_str(text).ok()) else {
         return Scan::Malformed;
     };
-    let status = value["status"].as_u64().and_then(|s| u16::try_from(s).ok());
-    match field("uri").and_then(|uri| web.weight(status, uri.as_bytes())) {
+    let status = entry.status.and_then(|s| u16::try_from(s).ok());
+    match request
+        .uri
+        .as_deref()
+        .and_then(|uri| web.weight(status, uri.as_bytes()))
+    {
         Some(weight) => Scan::Hit(Hit { ip, weight }),
         None => Scan::Miss,
     }
 }
 
 fn journal_time(line: &[u8]) -> Option<Ms> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    Some(
-        value["__REALTIME_TIMESTAMP"]
-            .as_str()?
-            .parse::<u64>()
-            .ok()?
-            / 1000,
-    )
+    let entry: JournalTime = serde_json::from_slice(line).ok()?;
+    Some(entry.timestamp?.parse::<u64>().ok()? / 1000)
 }
 
 fn caddy_time(line: &[u8]) -> Option<Ms> {
-    let seconds = serde_json::from_slice::<Value>(line).ok()?["ts"].as_f64()?;
+    let entry: CaddyTime = serde_json::from_slice(line).ok()?;
+    let seconds = entry.ts?;
     (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1000.0) as Ms)
 }
 
@@ -548,7 +601,7 @@ mod tests {
 
     #[test]
     fn sshd_failures_take_the_address_from_the_suffix_sshd_writes() {
-        let journal = Matcher::sshd(true);
+        let journal = Matcher::sshd(true, false);
         assert_eq!(
             hit(journal.scan(b"Failed password for root from 203.0.113.5 port 5555 ssh2")),
             Some((ip("203.0.113.5").unwrap(), 1))
@@ -576,7 +629,37 @@ mod tests {
             hit(journal.scan(b"Failed password for invalid user x from 6.6.6.6 port 1 ssh2 from 203.0.113.5 port 5555 ssh2")),
             Some((ip("203.0.113.5").unwrap(), 1))
         );
-        let file = Matcher::sshd(false);
+        // The opt-in pre-authentication lines: a host without password auth still counts.
+        let scan = Matcher::sshd(true, true);
+        assert_eq!(
+            hit(scan.scan(b"Invalid user admin from 203.0.113.5 port 5555")),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            hit(scan.scan(
+                b"Connection closed by authenticating user root 203.0.113.5 port 5555 [preauth]"
+            )),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            hit(scan
+                .scan(b"Connection closed by invalid user admin 203.0.113.5 port 5555 [preauth]")),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            hit(scan.scan(b"error: maximum authentication attempts exceeded for invalid user x from 203.0.113.5 port 5555 ssh2 [preauth]")),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            scan.scan(b"Accepted password for root from 203.0.113.5 port 5555 ssh2"),
+            Scan::Miss
+        );
+        let file = Matcher::sshd(false, true);
+        assert_eq!(
+            hit(file.scan(b"Dec 05 01:44:42 host sshd-session[1]: Invalid user admin from 203.0.113.5 port 5555")),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        let file = Matcher::sshd(false, false);
         assert_eq!(hit(file.scan(b"Jan  5 10:00:00 host sshd[123]: Failed password for root from 203.0.113.5 port 5555 ssh2")), Some((ip("203.0.113.5").unwrap(), 1)));
         assert_eq!(file.scan(b"Jan  5 10:00:00 host sudo: alice : Failed password for root from 203.0.113.5 port 5555 ssh2"), Scan::Miss);
         assert_eq!(file.scan(b"Jan  5 10:00:00 host sshd[123]: Failed password for \xff\xfe from 203.0.113.5 port 5555 ssh2"), Scan::Hit(Hit { ip: ip("203.0.113.5").unwrap(), weight: 1 }));
@@ -847,7 +930,7 @@ mod tests {
     #[test]
     fn sample_times_follow_each_log_format() {
         const T0: Ms = 1_796_428_800_000; // 2026-12-05T00:00:00Z
-        let sshd = Matcher::sshd(true);
+        let sshd = Matcher::sshd(true, false);
         let journal = br#"{"__CURSOR":"s=1","__REALTIME_TIMESTAMP":"1796428801123456","MESSAGE":"Failed password for root from 203.0.113.5 port 1 ssh2"}"#;
         assert_eq!(sshd.sample_time(journal), Some(T0 + 1_123));
         // A syslog file has no year: the line lands in the current one, not in 1970.

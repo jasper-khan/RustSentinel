@@ -987,6 +987,7 @@ impl Engine {
         if self.cfg.is_ignored(ip) {
             return Err(format!("{ip} is in ignore_ips"));
         }
+        let before = self.state.clone();
         let (ban, evicted) = self.state.ban(
             key,
             MANUAL_JAIL,
@@ -995,25 +996,35 @@ impl Engine {
             now_ms(),
             self.cfg.max_bans,
         )?;
-        audit!(
-            "info",
-            "ban",
-            "jail" = MANUAL_JAIL,
-            "ip" = key.text(),
-            "strikes" = ban.strikes,
-            "until" = expires_at.map(format_iso).unwrap_or_default()
-        );
-        if let Some(evicted) = evicted {
-            audit!(
-                "warn",
-                "ban_dropped",
-                "jail" = evicted.jail,
-                "ip" = evicted.ip,
-                "reason" = "active ban capacity reached"
-            );
-        }
         self.changed();
-        self.commit("manual ban")?;
+        let result = self.commit("manual ban");
+        if result
+            .as_ref()
+            .is_err_and(|e| e.starts_with("state file not saved"))
+        {
+            // The command failed before anything reached the disk: undo it, so a later
+            // retry cannot bring back a ban the administrator was told had failed.
+            self.state = before;
+        } else {
+            audit!(
+                "info",
+                "ban",
+                "jail" = MANUAL_JAIL,
+                "ip" = key.text(),
+                "strikes" = ban.strikes,
+                "until" = expires_at.map(format_iso).unwrap_or_default()
+            );
+            if let Some(evicted) = evicted {
+                audit!(
+                    "warn",
+                    "ban_dropped",
+                    "jail" = evicted.jail,
+                    "ip" = evicted.ip,
+                    "reason" = "active ban capacity reached"
+                );
+            }
+        }
+        result?;
         let until = expires_at
             .map(|at| format!("until {}", format_iso(at)))
             .unwrap_or_else(|| "permanently".into());
@@ -1032,6 +1043,7 @@ impl Engine {
         self.writable()?;
         let key =
             Key::fold(ip, self.cfg.ipv6_prefix).ok_or_else(|| format!("{ip} is never banned"))?;
+        let before = self.state.clone();
         let lifted = self.state.unban(&key, jail, now_ms());
         if lifted.is_empty() {
             return Err(format!(
@@ -1041,17 +1053,26 @@ impl Engine {
                     .unwrap_or_default()
             ));
         }
-        for ban in &lifted {
-            audit!(
-                "info",
-                "unban",
-                "jail" = &ban.jail,
-                "ip" = &ban.ip,
-                "by" = "manual"
-            );
-        }
         self.changed();
-        self.commit("manual unban")?;
+        let result = self.commit("manual unban");
+        if result
+            .as_ref()
+            .is_err_and(|e| e.starts_with("state file not saved"))
+        {
+            // Not on disk: undo it, exactly like manual_ban.
+            self.state = before;
+        } else {
+            for ban in &lifted {
+                audit!(
+                    "info",
+                    "unban",
+                    "jail" = &ban.jail,
+                    "ip" = &ban.ip,
+                    "by" = "manual"
+                );
+            }
+        }
+        result?;
         let lifted: Vec<String> = lifted
             .iter()
             .map(|ban| format!("{} ({} was left)", ban.jail, remaining(ban, now_ms())))

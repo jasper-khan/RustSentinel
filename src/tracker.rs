@@ -42,9 +42,10 @@ impl Tracker {
         None
     }
 
-    /// Frees slots down to `capacity`: what already ran out of the window goes first, then
-    /// the lowest score (the oldest on ties), so a flood of fresh addresses cannot push out
-    /// an address that is close to its threshold.
+    /// Frees slots: what already ran out of the window goes first, then the lowest score
+    /// (the oldest on ties), so a flood of fresh addresses cannot push out an address that
+    /// is close to its threshold. Evicting a batch keeps a unique-address flood from
+    /// scanning the whole table for every single newcomer.
     fn make_room(&mut self, jail: &str, since: Option<Ms>, capacity: usize) {
         let Some(windows) = self.windows.get_mut(jail) else {
             return;
@@ -53,19 +54,18 @@ impl Tracker {
             events.drain(..stale_count(events, since));
             !events.is_empty()
         });
-        while windows.len() > capacity {
-            let victim = windows
-                .iter()
-                .min_by_key(|(key, events)| {
-                    (score(events), events.last().map_or(0, |(at, _)| *at), **key)
-                })
-                .map(|(key, _)| *key);
-            match victim {
-                Some(victim) => {
-                    windows.remove(&victim);
-                }
-                None => break,
-            }
+        if windows.len() <= capacity {
+            return;
+        }
+        let excess = windows.len() - capacity;
+        let batch = excess.max(capacity / 10).max(1).min(windows.len());
+        let mut victims: Vec<(u32, Ms, Key)> = windows
+            .iter()
+            .map(|(key, events)| (score(events), events.last().map_or(0, |(at, _)| *at), *key))
+            .collect();
+        victims.select_nth_unstable(batch - 1);
+        for (_, _, key) in victims.into_iter().take(batch) {
+            windows.remove(&key);
         }
     }
 
@@ -179,6 +179,27 @@ mod tests {
         assert_eq!(
             tracker.record("web", 60_000, 20, 100, key(4), 5, 61_006),
             Some(20)
+        );
+    }
+
+    #[test]
+    fn a_unique_address_flood_is_evicted_in_batches() {
+        let mut tracker = Tracker::default();
+        let hit = |tracker: &mut Tracker, key: Key, at: Ms| {
+            tracker.record("flood", 60_000, 50, 100, key, 1, at)
+        };
+        for i in 0..100 {
+            hit(&mut tracker, key(i), 1_000);
+        }
+        for _ in 0..4 {
+            hit(&mut tracker, key(200), 1_000);
+        }
+        hit(&mut tracker, key(201), 1_001);
+        let tracked = tracked(&tracker, "flood");
+        assert!(tracked.len() <= 100, "{tracked:?}");
+        assert!(
+            tracked.contains(&200),
+            "the address close to its threshold must survive: {tracked:?}"
         );
     }
 

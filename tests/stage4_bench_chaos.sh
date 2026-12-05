@@ -15,7 +15,8 @@ ip netns list | awk '{print $1}' | grep -qx "$SUT" || "$H" up
 stage_init stage4
 chattr -i "$STATE_DIR" 2>/dev/null || true
 
-SSH_IP=10.200.99.30 LONG=198.18.200.1 SHORT=198.18.200.2 LIFTED=198.18.200.3
+SSH_IP=10.200.99.30 CARD_IP=10.200.99.42 AUTO=10.200.99.41
+LONG=198.18.200.1 SHORT=198.18.200.2 LIFTED=198.18.200.3
 FAULT_STATE=198.18.200.4 FAULT_NFT=198.18.200.5
 MARKER=192.0.2.250
 between() { [[ ${2:-} =~ ^[0-9]+$ ]] && (( $2 >= $1 && $2 <= $3 )); }
@@ -35,6 +36,7 @@ trap 'chattr -i "$STATE_DIR" 2>/dev/null; rm -f "$WORK/nft-refuses" 2>/dev/null;
 sshd_prepare
 sshd_start || { fail "the test sshd did not start in ns_sut"; stage_done stage4; exit 1; }
 atk_addr "$SSH_IP"
+atk_addr "$CARD_IP"
 
 cat >"$WORK/nft" <<SH
 #!/bin/sh
@@ -51,6 +53,7 @@ REFUSES="$WORK/nft-refuses"
 : >"$WORK/flood-live.log"
 : >"$WORK/round.log"
 : >"$WORK/storm.log"
+: >"$WORK/card.log"
 cat >"$WORK/bench.toml" <<EOF
 reconcile_interval_secs = 300
 max_bans = 10000
@@ -97,6 +100,17 @@ ports = [8081]
 window = "10m"
 threshold = 3
 ban_time = "300s"
+ban_time_factor = 1.0
+
+[jail.card]
+enabled = true
+preset = "nginx_access"
+log = "$WORK/card.log"
+mode = "enforce"
+ports = [8082]
+window = "1m"
+threshold = 100
+ban_time = "60s"
 ban_time_factor = 1.0
 EOF
 CFG="$WORK/bench.toml"
@@ -225,6 +239,40 @@ nft_sut -j list set inet rustban s4_8081 2>/dev/null | jq -r '[.nftables[]|.set?
 sort "$WORK/storm-ips.txt" >"$WORK/storm-want.txt"
 check "all 500 addresses are present, none lost" diff -q "$WORK/storm-want.txt" "$WORK/storm-got.txt"
 
+echo "== 3b. 25,000 unique addresses: eviction stays cheap, SSH stays fast =="
+python3 - "$WORK/card.log" <<'PY'
+import sys
+path = sys.argv[1]
+line = '{} - - [05/Dec/2026:03:00:00 +0000] "GET /x HTTP/1.1" {} 12 "-" "curl/8" "-"\n'
+with open(path, "w") as f:
+    for i in range(24_900):
+        f.write(line.format(f"10.201.{i // 250}.{i % 250 + 1}", 401))
+    for _ in range(100):
+        f.write(line.format("10.201.200.1", 401))
+PY
+T_CARD=$(now_ms)
+fail_ssh 2 "nosuch@$SUT4" "$CARD_IP" || fail "the ssh client could not reach sshd during the high-cardinality backlog"
+T0=$(now_ms)
+ssh_try "nosuch@$SUT4" "$CARD_IP" || fail "the third ssh attempt did not reach sshd"
+if wait_elem s4_all "$CARD_IP" 2; then
+    CARD_SSH_MS=$(( $(now_ms) - T0 ))
+    pass "the SSH ban was visible ${CARD_SSH_MS}ms into the 25k-address backlog"
+else
+    CARD_SSH_MS=99999
+    fail "no SSH ban during the high-cardinality backlog"
+fi
+if wait_elem s4_8082 10.201.200.1 10; then
+    CARD_DRAIN_MS=$(( $(now_ms) - T_CARD ))
+    pass "25,000 unique addresses drained in ${CARD_DRAIN_MS}ms"
+else
+    CARD_DRAIN_MS=99999
+    fail "the 25k-address backlog did not finish"
+fi
+check "the SSH ban stayed under 500ms with 25k tracked addresses" test "$CARD_SSH_MS" -lt 500
+check "the high-cardinality backlog drained under 1.5s" test "$CARD_DRAIN_MS" -lt 1500
+rb unban "$CARD_IP" >/dev/null 2>&1
+rb unban 10.201.200.1 >/dev/null 2>&1
+
 echo "== 4. crash and restart: acknowledged bans and unbans, original expiry =="
 rb ban "$LONG" permanent >/dev/null || fail "the permanent ban failed"
 rb ban "$SHORT" 60s >/dev/null || fail "the 60s ban failed"
@@ -245,7 +293,7 @@ check "the timed ban came back with its original end" bash -c '(($1 - $2 <= 2000
 check "the acknowledged unban stayed lifted" status_lacks "$LIFTED"
 check "the state and kernel agree after the restart" status_says "0 difference(s) between state and kernel"
 
-echo "== 5. a state write failure is visible, then converges =="
+echo "== 5. a failed manual write is rolled back; an automatic hit converges =="
 chattr +i "$STATE_DIR"
 if rb ban "$FAULT_STATE" 60s >"$WORK/state-fault.out" 2>&1; then
     fail "a ban reported success although the state could not be written"
@@ -253,10 +301,33 @@ else
     pass "the ban exits non-zero when the state write fails"
 fi
 check "the error names the state file" grep -q "state file not saved" "$WORK/state-fault.out"
-check "status shows the ban the kernel lacks" status_says "$FAULT_STATE is banned in the state but missing from the kernel"
+check "the failed manual ban is not shown in the status" status_lacks "$FAULT_STATE"
+check "the failed manual ban is not in the kernel" test "$(elem_left s4_all "$FAULT_STATE")" = absent
+# An automatic hit is different: it is meant to be retried from memory.
+for _ in 1 2 3; do
+    printf '%s host sshd-session[1]: Failed password for invalid user x from %s port 1 ssh2\n' \
+        "$(date -u '+%b %e %H:%M:%S')" "$AUTO" >>"$WORK/round.log"
+done
+if wait_for 'rb status | grep -q "^10\.200\.99\.41 | round |"' 3; then
+    pass "the automatic hit is in the in-memory state"
+else
+    fail "the automatic hit did not reach the state"
+fi
+check "the automatic hit is not in the kernel while the disk is unwritable" test "$(elem_left s4_all "$AUTO")" = absent
 chattr -i "$STATE_DIR"
-if wait_elem s4_all "$FAULT_STATE" 3; then pass "once the disk accepts writes the ban converges"; else fail "the ban did not converge after the write recovered"; fi
-check "state and kernel agree after the write failure" status_says "0 difference(s) between state and kernel"
+sleep 1
+check "the failed manual ban was not silently applied" status_lacks "$FAULT_STATE"
+check "and it is still absent from the kernel" test "$(elem_left s4_all "$FAULT_STATE")" = absent
+if wait_elem s4_all "$AUTO" 3; then
+    pass "the automatic hit saved and converged once the disk recovered"
+else
+    fail "the automatic hit did not converge after recovery"
+fi
+check "state and kernel agree after the automatic convergence" status_says "0 difference(s) between state and kernel"
+rb unban "$AUTO" >/dev/null
+rb ban "$FAULT_STATE" 60s >/dev/null || fail "a manual ban after recovery failed"
+wait_elem s4_all "$FAULT_STATE" 3 || fail "the manual ban after recovery did not reach the kernel"
+check "a manual ban works again after recovery" test "$(elem_left s4_all "$FAULT_STATE")" -gt 0
 rb unban "$FAULT_STATE" >/dev/null
 
 echo "== 6. an nft commit failure is visible, then converges =="
@@ -296,6 +367,9 @@ echo "== record =="
     echo "bench_latency_max_ms=$LAT_MAX"
     echo "bench_storm_ips=500"
     echo "bench_storm_ms=$STORM_MS"
+    echo "bench_card_ips=25000"
+    echo "bench_card_drain_ms=$CARD_DRAIN_MS"
+    echo "bench_card_ssh_ms=$CARD_SSH_MS"
     echo "bench_kill_restart=ok"
     echo "bench_state_write_fault=ok"
     echo "bench_nft_fault=ok"

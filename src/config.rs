@@ -262,6 +262,9 @@ struct RawJail {
     ban_time_factor: Option<f64>,
     ban_time_max: Option<String>,
     track_capacity: Option<usize>,
+    /// Count the pre-authentication lines that have no `Failed <method>` line of their own
+    /// (`Invalid user`, `Connection closed ... [preauth]`, maximum attempts).
+    sshd_scan: Option<bool>,
     address: Option<Address>,
     status_weight: Option<BTreeMap<String, u32>>,
     path_weight: Option<BTreeMap<String, u32>>,
@@ -439,10 +442,12 @@ impl Jail {
             ("path_weight", raw.path_weight.is_some()),
             ("hosts", raw.hosts.is_some()),
             ("rules", raw.rules.is_some()),
+            ("sshd_scan", raw.sshd_scan.is_some()),
         ] {
             let applies = matches!(
                 (preset, field),
-                ("nginx_access", "address" | "status_weight" | "path_weight")
+                ("sshd", "sshd_scan")
+                    | ("nginx_access", "address" | "status_weight" | "path_weight")
                     | (
                         "caddy",
                         "address" | "status_weight" | "path_weight" | "hosts"
@@ -455,7 +460,10 @@ impl Jail {
         }
         let (mut web, mut rules) = (None, None);
         let matcher = match preset {
-            "sshd" => Matcher::sshd(matches!(source, Source::Journal(_))),
+            "sshd" => Matcher::sshd(
+                matches!(source, Source::Journal(_)),
+                raw.sshd_scan.unwrap_or(false),
+            ),
             "nginx_limit_req" => Matcher::nginx_limit_req(),
             "nginx_access" | "caddy" => {
                 let opts = web_opts(raw)?;
@@ -866,6 +874,14 @@ mod tests {
                 .unwrap_err()
                 .contains("`preset`: unknown value")
         );
+    }
+
+    #[test]
+    fn sshd_scan_is_opt_in_and_belongs_to_sshd_only() {
+        assert!(Config::parse(&format!("{SSHD}sshd_scan = true\n")).is_ok());
+        let custom = "[jail.x]\nenabled = true\npreset = \"custom\"\nlog = \"/tmp/x.log\"\nports = [8080]\nwindow = \"1m\"\nthreshold = 3\nban_time = \"10m\"\nsshd_scan = true\n\n[[jail.x.rules]]\npattern = '(?P<ip>[0-9.]+) x'\n";
+        let error = Config::parse(custom).unwrap_err();
+        assert!(error.contains("`sshd_scan` does not apply"), "{error}");
     }
 
     #[test]

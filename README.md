@@ -83,7 +83,7 @@ Then create the service account and install the files:
 ```sh
 useradd --system --no-create-home --shell /usr/sbin/nologin rustban
 install -D -m 0755 rustban /usr/local/sbin/rustban
-install -D -m 0755 rustban.service /etc/systemd/system/rustban.service
+install -D -m 0644 rustban.service /etc/systemd/system/rustban.service
 install -d -m 0755 /etc/rustban
 install -m 0644 example.toml /etc/rustban/config.toml
 ```
@@ -165,7 +165,9 @@ The presets read:
 
 - `sshd`: `sshd`, `sshd-session` and `sshd-auth` lines of `Failed ... from ADDR` (journald
   or a syslog-format file). With a journal source the trusted `_SYSTEMD_UNIT` field selects
-  the unit.
+  the unit. On hosts with password auth disabled, `sshd_scan = true` additionally counts
+  `Invalid user ...`, `Connection closed by ... [preauth]` and `maximum authentication
+  attempts exceeded ...`; it can add one hit per connection.
 - `nginx_access`: the combined format plus a trailing `"$http_x_forwarded_for"`; 401/403
   score one, `.env` and `.git` in the path score 20, ordinary 404 scores nothing.
 - `nginx_limit_req`: `limiting requests ... client: ADDR` lines from the error log.
@@ -360,7 +362,7 @@ cp /etc/rustban/config.toml /var/lib/rustban/config.toml.bak
 cp /var/lib/rustban/state.json /var/lib/rustban/state.json.bak
 tar xzf rustban-<new-version>-x86_64-unknown-linux-gnu.tar.gz
 install -m 0755 rustban-<new-version>-x86_64-unknown-linux-gnu/rustban /usr/local/sbin/rustban
-install -m 0755 rustban-<new-version>-x86_64-unknown-linux-gnu/rustban.service /etc/systemd/system/rustban.service
+install -m 0644 rustban-<new-version>-x86_64-unknown-linux-gnu/rustban.service /etc/systemd/system/rustban.service
 systemctl daemon-reload
 rustban check -c /etc/rustban/config.toml
 systemctl start rustban

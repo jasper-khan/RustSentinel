@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use inotify::{Inotify, WatchDescriptor, WatchMask};
-use serde_json::Value;
+use serde::Deserialize;
 
 use crate::config::{Jail, Source as LogSource};
 use crate::matcher::{Matcher, Scan};
@@ -77,7 +77,7 @@ impl<R: Read> LineReader<R> {
         &mut self.inner
     }
 
-    /// Bytes of complete lines read so far, newlines included.
+    /// Bytes of the file consumed so far, including bytes of a line still being assembled.
     pub fn consumed(&self) -> u64 {
         self.consumed
     }
@@ -103,6 +103,9 @@ impl<R: Read> LineReader<R> {
                 if !self.discarding {
                     self.carry.extend_from_slice(tail);
                 }
+                // Count every byte, discarded or carried: the offset has to match the file
+                // so a truncation is noticed even after an overlong line.
+                self.consumed += tail.len() as u64;
                 (self.start, self.end) = (0, 0);
                 if self.eof {
                     // A last line without its newline is an unfinished record: dropped.
@@ -120,7 +123,7 @@ impl<R: Read> LineReader<R> {
                 self.line.extend_from_slice(&self.carry);
                 self.line.extend_from_slice(complete);
             }
-            self.consumed += self.carry.len() as u64 + complete.len() as u64 + 1;
+            self.consumed += complete.len() as u64 + 1;
             self.carry.clear();
             self.start += newline + 1;
             if !too_long && !std::mem::take(&mut self.discarding) {
@@ -279,8 +282,7 @@ impl Follow {
         match open_log(&self.path) {
             Ok(mut file) => {
                 let consumed = if self.cold {
-                    let size = file.metadata()?.size();
-                    file.seek(SeekFrom::End(0))?;
+                    let size = file.seek(SeekFrom::End(0))?;
                     self.cold = false;
                     size
                 } else {
@@ -418,6 +420,23 @@ fn file_loop(mut ctx: Ctx, mut follow: Follow, stop: Arc<AtomicBool>) {
     }
 }
 
+/// The journal fields a follower needs. `MESSAGE` is a byte array when systemd cannot encode
+/// it as a JSON string (invalid UTF-8 or control bytes), so both forms are kept.
+#[derive(Deserialize)]
+struct JournalEntry {
+    #[serde(rename = "__CURSOR", default)]
+    cursor: Option<String>,
+    #[serde(rename = "MESSAGE", default)]
+    message: Option<JournalMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JournalMessage {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
 /// Reads one `journalctl` run to its end. `Ok(())` means a stop was asked for; otherwise the
 /// reason it ended, with `cursor` left at the last entry read.
 fn follow_journal(
@@ -474,7 +493,7 @@ fn follow_journal(
                 break;
             }
         };
-        let entry: Value = match serde_json::from_slice(line) {
+        let entry: JournalEntry = match serde_json::from_slice(line) {
             Ok(entry) => entry,
             Err(_) => {
                 ctx.note("journalctl printed a line that is not a JSON entry".into());
@@ -482,11 +501,13 @@ fn follow_journal(
             }
         };
         // Kept for every entry, so a restart never replays what was already scored.
-        if let Some(seen) = entry["__CURSOR"].as_str() {
-            *cursor = Some(seen.to_string());
+        if let Some(seen) = entry.cursor {
+            *cursor = Some(seen);
         }
-        if let Some(message) = entry["MESSAGE"].as_str() {
-            ctx.scan_one(message.as_bytes());
+        match entry.message {
+            Some(JournalMessage::Text(text)) => ctx.scan_one(text.as_bytes()),
+            Some(JournalMessage::Bytes(bytes)) => ctx.scan_one(&bytes),
+            None => {}
         }
     }
     // Closing the pipe makes the follower kill journalctl and exit.
@@ -608,57 +629,65 @@ impl SourceHandle {
 /// `rustban __follow -- CMD ARGS...`: runs CMD with the caller's stdio until it exits, or
 /// until stdin closes (the parent is gone, or asked for a stop), then kills it. That is how
 /// the daemon owns journalctl's lifetime without unsafe code: it only has to drop a pipe.
+enum FollowEvent {
+    Exit(io::Result<std::process::ExitStatus>),
+    ParentGone,
+}
+
 pub fn follow(args: &[String]) -> i32 {
-    use rustix::fs::OFlags;
-    // Released before the first read below: stdin's lock must not be held twice on one thread.
-    let nonblocking = {
-        let locked = std::io::stdin().lock();
-        rustix::fs::fcntl_getfl(&locked)
-            .and_then(|flags| rustix::fs::fcntl_setfl(&locked, flags | OFlags::NONBLOCK))
-    };
-    if let Err(e) = nonblocking {
-        eprintln!("rustban __follow: cannot make stdin non-blocking: {e}");
-        return 1;
-    }
-    if parent_gone() {
-        return 0;
-    }
     let Some((program, args)) = args.split_first() else {
         eprintln!("rustban __follow: no command given");
         return 2;
     };
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null());
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
             eprintln!("rustban __follow: cannot start {program}: {e}");
             return 1;
         }
     };
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.code().unwrap_or(1),
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("rustban __follow: cannot wait for {program}: {e}");
-                let _ = child.kill();
-                let _ = child.wait();
-                return 1;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Block on both events instead of polling: a wrapper that wakes ten times a second is
+    // needless idle work.
+    let waiter = tx.clone();
+    thread::spawn(move || {
+        let mut child = child;
+        let _ = waiter.send(FollowEvent::Exit(child.wait()));
+    });
+    thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 256];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(FollowEvent::ParentGone);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = tx.send(FollowEvent::ParentGone);
+                    break;
+                }
             }
         }
-        if parent_gone() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return 0;
-        }
-        thread::sleep(Duration::from_millis(100));
+    });
+    let first = rx.recv();
+    if !matches!(first, Ok(FollowEvent::ParentGone)) {
+        return match first {
+            Ok(FollowEvent::Exit(Ok(status))) => status.code().unwrap_or(1),
+            _ => 1,
+        };
     }
-}
-
-/// stdin reads as closed once the parent dropped the other end of the pipe.
-fn parent_gone() -> bool {
-    matches!(std::io::stdin().lock().read(&mut [0u8; 1]), Ok(0))
+    // The daemon closed the pipe: kill the child; its waiter reaps it and reports back.
+    if let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX)) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+    let _ = rx.recv();
+    0
 }
 
 #[cfg(test)]
@@ -690,7 +719,9 @@ mod tests {
         }
         assert_eq!(reader.read_line().unwrap(), Piece::Line(&crossing));
         assert!(matches!(reader.read_line(), Ok(Piece::Eof)));
-        assert_eq!(reader.consumed(), (65_000 + 701) as u64);
+        // The unfinished last line is dropped, but its bytes were still consumed: the offset
+        // must match the file so a later truncation is noticed.
+        assert_eq!(reader.consumed(), sample.len() as u64);
     }
 
     #[test]
@@ -704,5 +735,34 @@ mod tests {
         let at_limit = text(&[&vec![b'y'; MAX_LINE], b"\n"]);
         let mut reader = LineReader::new(&at_limit[..]);
         assert!(matches!(reader.read_line(), Ok(Piece::Line(line)) if line.len() == MAX_LINE));
+    }
+
+    #[test]
+    fn journal_messages_keep_text_and_byte_arrays() {
+        let text: JournalEntry =
+            serde_json::from_slice(br#"{"__CURSOR":"c1","MESSAGE":"hello"}"#).unwrap();
+        assert_eq!(text.cursor.as_deref(), Some("c1"));
+        assert!(matches!(text.message, Some(JournalMessage::Text(t)) if t == "hello"));
+        let bytes: JournalEntry =
+            serde_json::from_slice(br#"{"__CURSOR":"c2","MESSAGE":[70,97,105,108]}"#).unwrap();
+        assert!(
+            matches!(bytes.message, Some(JournalMessage::Bytes(b)) if b == b"Fail"),
+            "a byte-array MESSAGE must not be dropped"
+        );
+    }
+
+    #[test]
+    fn an_overlong_line_across_chunks_counts_every_byte() {
+        let long = vec![b'z'; 1024 * 1024];
+        let sample = text(&[b"first\n", &long, b"\nvalid\n"]);
+        let mut reader = LineReader::new(&sample[..]);
+        assert!(matches!(reader.read_line(), Ok(Piece::Line(b"first"))));
+        assert!(matches!(reader.read_line(), Ok(Piece::Line(b"valid"))));
+        assert!(
+            reader.consumed() == sample.len() as u64,
+            "consumed {} != file length {}",
+            reader.consumed(),
+            sample.len()
+        );
     }
 }

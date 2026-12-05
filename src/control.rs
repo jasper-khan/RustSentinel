@@ -15,6 +15,10 @@ use crate::Msg;
 
 /// One request is at most this long; a longer one is refused unread.
 pub const MAX_REQUEST: usize = 4096;
+/// How long the single control thread waits for one client to finish its request. A client
+/// that connects and sends nothing must not block every other CLI call for a minute.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a CLI waits for the daemon's answer; a reload may apply a large nft batch.
 const WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +126,7 @@ impl Server {
 
 /// Reads one request and queues it for the engine, which owns the stream from then on.
 fn serve(stream: UnixStream, tx: &SyncSender<Msg>) {
-    let _ = stream.set_read_timeout(Some(WAIT));
+    let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     let outcome = match (&mut reader)

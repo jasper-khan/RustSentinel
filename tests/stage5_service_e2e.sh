@@ -85,7 +85,7 @@ if ! id rustban >/dev/null 2>&1; then
 fi
 usermod -aG systemd-journal rustban
 install -D -m 0755 "$BIN" /usr/local/sbin/rustban
-install -D -m 0755 "$ROOT/deploy/rustban.service" /etc/systemd/system/rustban.service
+install -D -m 0644 "$ROOT/deploy/rustban.service" /etc/systemd/system/rustban.service
 mkdir -p /etc/systemd/system/rustban.service.d
 printf '[Service]\nNetworkNamespacePath=/run/netns/%s\n' "$SUT" >/etc/systemd/system/rustban.service.d/ns.conf
 install -d -m 0755 /etc/rustban

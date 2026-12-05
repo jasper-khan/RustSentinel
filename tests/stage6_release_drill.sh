@@ -83,7 +83,7 @@ EOF
 }
 install_binary_and_unit() {   # install_binary_and_unit PKG_DIR
     install -m 0755 "$1/rustban" "$RUSTBAN"
-    install -m 0755 "$1/rustban.service" "$UNIT"
+    install -m 0644 "$1/rustban.service" "$UNIT"
     mkdir -p /etc/systemd/system/rustban.service.d
     printf '[Service]\nNetworkNamespacePath=/run/netns/%s\n' "$SUT" >"$DROPIN"
     systemctl daemon-reload
@@ -107,7 +107,8 @@ trap 'sshd_stop; [ -n "${NGINX_PID:-}" ] && kill "$NGINX_PID" 2>/dev/null' EXIT
 echo "== 0. clean the host, rebuild the test topology =="
 systemctl stop rustban 2>/dev/null
 systemctl disable rustban 2>/dev/null
-systemctl reset-failed rustban 2>/dev/nullremove_file "$DROPIN"
+systemctl reset-failed rustban 2>/dev/null
+remove_file "$DROPIN"
 rmdir /etc/systemd/system/rustban.service.d 2>/dev/null
 remove_file "$UNIT"
 remove_file "$RUSTBAN"

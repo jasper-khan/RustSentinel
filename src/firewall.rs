@@ -157,6 +157,23 @@ fn rule_signatures(scopes: &[Scope]) -> Vec<RuleSignature> {
     signatures
 }
 
+/// The ports a `dport` match compares against. nft prints a single port as a number,
+/// several as `{"set": [80, 443]}`; both spell the same rule.
+fn dport_value(value: &Value) -> Option<Vec<u64>> {
+    let mut ports: Vec<u64> = match value {
+        Value::Array(items) => items.iter().filter_map(Value::as_u64).collect(),
+        Value::Object(map) => map
+            .get("set")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect(),
+        single => return single.as_u64().map(|port| vec![port]),
+    };
+    ports.sort_unstable();
+    Some(ports)
+}
+
 fn rule_signature(rule: &Value) -> Option<RuleSignature> {
     let mut ports = Vec::new();
     let mut set = None;
@@ -170,10 +187,7 @@ fn rule_signature(rule: &Value) -> Option<RuleSignature> {
             &value["match"]
         };
         if matched["left"]["payload"]["field"] == "dport" {
-            ports = match &matched["right"] {
-                Value::Array(items) => items.iter().filter_map(Value::as_u64).collect(),
-                single => single.as_u64().into_iter().collect(),
-            };
+            ports = dport_value(&matched["right"]).unwrap_or_default();
         }
         if let Some(name) = matched["right"]
             .as_str()
@@ -404,6 +418,25 @@ pub fn converge_script(
         script.push_str(&format!("add table {FAMILY} {TABLE}\n"));
     }
     let names = set_names(scopes);
+    let unused: Vec<&String> = view
+        .sets
+        .keys()
+        .filter(|name| set_spec(name).is_some() && !names.contains(name))
+        .collect();
+    let set_changes = names
+        .iter()
+        .any(|name| view.sets.get(name).is_some_and(|seen| !seen.spec_ok))
+        || !unused.is_empty();
+    // A rule that still references a set keeps the kernel from deleting it: remove the
+    // references first, then the sets, then put the rules back.
+    let flush =
+        view.chain.is_some() && (!view.rules_ok || view.chain == Some(false) || set_changes);
+    if flush {
+        script.push_str(&format!("flush chain {FAMILY} {TABLE} {CHAIN}\n"));
+    }
+    if view.chain == Some(false) {
+        script.push_str(&format!("delete chain {FAMILY} {TABLE} {CHAIN}\n"));
+    }
     for name in &names {
         match view.sets.get(name) {
             Some(seen) if seen.spec_ok => {}
@@ -419,17 +452,12 @@ pub fn converge_script(
         }
     }
     // A set no scope uses any more goes away together with its leftover elements.
-    for name in view
-        .sets
-        .keys()
-        .filter(|name| set_spec(name).is_some() && !names.contains(name))
-    {
+    for name in unused {
         script.push_str(&format!("delete set {FAMILY} {TABLE} {name}\n"));
     }
     match view.chain {
         Some(true) => {}
         Some(false) => {
-            script.push_str(&format!("delete chain {FAMILY} {TABLE} {CHAIN}\n"));
             script.push_str(&declare_chain());
             script.push('\n');
         }
@@ -438,8 +466,7 @@ pub fn converge_script(
             script.push('\n');
         }
     }
-    if !view.rules_ok {
-        script.push_str(&format!("flush chain {FAMILY} {TABLE} {CHAIN}\n"));
+    if flush || view.chain.is_none() {
         for rule in rules(scopes) {
             script.push_str(&rule);
             script.push('\n');
@@ -889,6 +916,31 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_port_dport_rule_reads_the_anonymous_set() {
+        let rule: Value = serde_json::from_str(
+            r#"{"expr":[
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":{"set":[443,80]}}},
+                {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_80_443"}},
+                {"counter":null},
+                {"drop":null}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule_signature(&rule),
+            Some((vec![80, 443], Some("s4_80_443".into()), "drop".into()))
+        );
+        let single: Value = serde_json::from_str(
+            r#"{"expr":[{"match":{"left":{"payload":{"field":"dport"}},"right":8080}},{"drop":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule_signature(&single),
+            Some((vec![8080], None, "drop".into()))
+        );
+    }
+
+    #[test]
     fn converge_replaces_what_is_wrong_and_leaves_the_rest() {
         let scopes = [Scope::All, Scope::ports(vec![8080]).unwrap()];
         let allow = (
@@ -907,11 +959,56 @@ mod tests {
         );
         damaged.sets.insert("s4_80_443".into(), SetView::default());
         let script = converge_script(&scopes, &damaged, &desired(), (&allow.0, &allow.1), NOW);
-        assert!(script.contains("delete set inet rustban s4_8080\nadd set inet rustban s4_8080 { type ipv4_addr; flags timeout; }\n"));
+        let flush = script
+            .find("flush chain inet rustban prerouting\n")
+            .expect("the chain is flushed first");
+        let del_chain = script
+            .find("delete chain inet rustban prerouting\n")
+            .expect("the wrong chain is replaced");
+        let del_set = script
+            .find("delete set inet rustban s4_8080\n")
+            .expect("the wrong set is replaced");
+        assert!(flush < del_chain && flush < del_set, "{script}");
+        assert!(
+            script.contains("add set inet rustban s4_8080 { type ipv4_addr; flags timeout; }\n")
+        );
         assert!(script.contains("delete set inet rustban s4_80_443\n"));
-        assert!(script.contains("delete chain inet rustban prerouting\nadd chain inet rustban prerouting { type filter hook prerouting priority -110; policy accept; }\nflush chain inet rustban prerouting\n"));
+        assert!(script.contains("add chain inet rustban prerouting { type filter hook prerouting priority -110; policy accept; }\n"));
         assert!(!script.contains("add element inet rustban s4_all"));
         assert!(!script.contains("flush set inet rustban allow_v"));
+    }
+
+    #[test]
+    fn a_removed_or_replaced_set_never_keeps_its_rules_referencing_it() {
+        let allow = (vec!["127.0.0.0/8".to_string()], vec!["::1/128".to_string()]);
+        // A set no scope uses any more.
+        let scopes = [Scope::All];
+        let mut view = listed(&scopes);
+        view.rules_ok = false;
+        view.sets.insert("s4_8080".into(), SetView::default());
+        let script = converge_script(&scopes, &view, &desired(), (&allow.0, &allow.1), NOW);
+        let flush = script.find("flush chain").expect("flush first");
+        let delete = script
+            .find("delete set inet rustban s4_8080\n")
+            .expect("the unused set is removed");
+        assert!(flush < delete, "{script}");
+        // A set the scopes still use, but with the wrong spec.
+        let scopes = [Scope::All, Scope::ports(vec![8080]).unwrap()];
+        let mut view = listed(&scopes);
+        view.rules_ok = true;
+        view.sets.insert(
+            "s4_8080".into(),
+            SetView {
+                spec_ok: false,
+                ..SetView::default()
+            },
+        );
+        let script = converge_script(&scopes, &view, &desired(), (&allow.0, &allow.1), NOW);
+        let flush = script.find("flush chain").expect("flush first");
+        let delete = script
+            .find("delete set inet rustban s4_8080\n")
+            .expect("the wrong set is replaced");
+        assert!(flush < delete, "{script}");
     }
 
     #[test]
@@ -989,7 +1086,7 @@ mod tests {
             NOW,
         );
         let lines: Vec<&str> = script.lines().collect();
-        assert_eq!(lines.len(), 20);
+        assert_eq!(lines.len(), 19);
         assert_eq!(lines[0], "add table inet rustban");
         assert!(lines[1]
             .starts_with("add set inet rustban allow_v4 { type ipv4_addr; flags interval; }"));

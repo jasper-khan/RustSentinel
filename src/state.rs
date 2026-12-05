@@ -180,7 +180,7 @@ type BanId = (Key, String);
 
 /// The authoritative list of bans. One writer at a time: the daemon, or an offline CLI
 /// holding the same lock.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct State {
     bans: HashMap<BanId, Ban>,
     /// How often each address has been banned by a jail; feeds the back-off.

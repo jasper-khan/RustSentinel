@@ -260,6 +260,57 @@ check "the process survived the FIFO refusal and still runs" test "$(rb_pid)" = 
 check "the existing sources kept working through the refusals" blocked "nosuch@$SUT4"
 check "the file descriptor count did not grow across refused reloads" between $((FD_BASE - 2)) "$(fd_count "$PID")" $((FD_BASE + 2))
 
+echo "== 1b. multi-port scopes: no false repair, and a removed scope reloads =="
+: >"$WORK/web.log"
+SELF=$(count_log "event=self_healed")
+write_base
+cat >>"$CFG" <<EOF
+
+[jail.web]
+enabled = true
+preset = "nginx_access"
+log = "$WORK/web.log"
+mode = "enforce"
+ports = [8080, 8081]
+window = "1m"
+threshold = 3
+ban_time = "60s"
+ban_time_factor = 1.0
+EOF
+rb reload >/dev/null 2>&1 || fail "the multi-port reload was refused"
+check "the two-port rule is recognised as structure ok" status_says "structure ok"
+check "the multi-port set exists in the kernel" nft_sut list set inet rustban s4_8080_8081
+sleep 2.5
+check "two reconcile cycles did not rebuild the multi-port rules" test "$(count_log "event=self_healed")" = "$SELF"
+write_base
+cat >>"$CFG" <<EOF
+
+[jail.web]
+enabled = true
+preset = "nginx_access"
+log = "$WORK/web.log"
+mode = "enforce"
+ports = [8081]
+window = "1m"
+threshold = 3
+ban_time = "60s"
+ban_time_factor = 1.0
+EOF
+if rb reload >"$WORK/reload.out" 2>&1; then
+    pass "a reload that removes one entry port succeeds"
+else
+    fail "a reload that removes one entry port failed"; cat "$WORK/reload.out"
+fi
+check "the old multi-port set is gone" test -z "$(nft_sut list set inet rustban s4_8080_8081 2>/dev/null)"
+check "the remaining port set exists" nft_sut list set inet rustban s4_8081
+check "the new rule layout is structure ok" status_says "structure ok"
+sleep 2.5
+check "the scope change did not leave a rebuild loop" test "$(count_log "event=self_healed")" = "$SELF"
+write_base
+rb reload >/dev/null 2>&1 || fail "the reload that removes the web jail failed"
+check "the remaining port set is gone" test -z "$(nft_sut list set inet rustban s4_8081 2>/dev/null)"
+check "the daemon still has a clean structure" status_says "structure ok"
+
 echo "== 2. a valid reload updates the kernel allow list and keeps bans =="
 write_allow
 # First the nft failure path: the file is valid, but nft refuses the new allow set.
