@@ -55,7 +55,7 @@ ban_time_max = "7d"
 # threshold = 5
 # ban_time = "10m"
 
-# Nginx (or Apache) combined access log. The expected format is combined plus an optional
+# Nginx combined access log. The expected format is combined plus an optional
 # trailing "$http_x_forwarded_for" (the log_format below).
 # Defaults:
 #   status_weight: 401=1, 403=1, 429=2 (404 stays off unless listed; supports "4xx", "5xx", "*")

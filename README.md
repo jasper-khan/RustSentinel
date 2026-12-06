@@ -187,7 +187,7 @@ The presets read:
   hosts with password auth disabled, `sshd_scan = true` additionally counts `Invalid user ...`,
   `Connection closed by ... [preauth]` and `maximum authentication attempts exceeded ...`; it
   can add one hit per connection.
-- `nginx_access`: standard Nginx or Apache `combined` logs (plus an optional trailing
+- `nginx_access`: standard Nginx `combined` logs (plus an optional trailing
   `"$http_x_forwarded_for"`). By default `401=1`, `403=1`, `429=2`; high-signal paths
   (`.env`, `.git`, `/.svn`, `/.hg`, `/.aws`, `.ds_store`, `../`) and 16 pure scanner UAs
   (`sqlmap`, `nikto`, `nuclei`, `masscan`, `zgrab`, `gobuster`, `dirbuster`, `ffuf`,
@@ -422,11 +422,28 @@ systemctl start rustsentinel
 ```
 
 Bans are restored from the state: a timed ban keeps its original end and a permanent ban
-stays permanent. If the new version reports the state as incompatible, stop, restore the
-backups and reinstall the previous package; the state file format is listed in its `format`
-field and a mismatched file is refused rather than rewritten.
+stays permanent. Upgrades from `1.0.x` are forward-compatible for all existing configs and
+`state.json` files (`format = 1`).
 
-Rollback is the same sequence with the previous tarball.
+Rollback to `1.0.x` is only direct if neither `udp_ports` nor any post-`1.0.2` config keys
+(`json_access`, `ua_weight`, `ignore_paths`, `methods`, `fields`) are in use. Once a jail
+records a `udp:` or `tcp:...;udp:...` ban in `state.json`, a `1.0.x` binary cannot parse
+that scope and will start in `state=degraded` (writes paused). Before downgrading to `1.0.x`:
+
+```sh
+systemctl stop rustsentinel
+# Either restore the pre-upgrade backups taken above:
+cp /var/lib/rustsentinel/config.toml.bak /etc/rustsentinel/config.toml
+cp /var/lib/rustsentinel/state.json.bak /var/lib/rustsentinel/state.json
+# Or remove new config keys, lift any udp_ports bans before stopping, and verify:
+#   rustsentinel check -c /etc/rustsentinel/config.toml
+# Then reinstall the previous tarball, start the service, and confirm `state=ok` in:
+#   rustsentinel status
+```
+
+If any version reports the state as incompatible, stop, restore the backups and reinstall the
+previous package; the state file format is listed in its `format` field and a mismatched file
+is refused rather than rewritten.
 
 ## Troubleshooting
 

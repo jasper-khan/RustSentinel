@@ -259,15 +259,16 @@ fn sshd_scan(journal: bool) -> Vec<Regex> {
 }
 static LIMIT_REQ: LazyLock<Regex> =
     LazyLock::new(|| rx(r"(?-u)limiting requests,.*? client: (?P<ip>[0-9A-Fa-f.:]+), "));
-// combined (+ an optional trailing "$http_x_forwarded_for"), with `"` and `\` escaped by nginx.
+// combined (+ an optional trailing "$http_x_forwarded_for"), supporting both nginx (`\x22`)
+// and Apache (`\"`, `\\`) escaping inside quoted fields and `$remote_user`.
 static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r#"(?-u)^(?P<ip>\S+) \S+ [^"]*\[[^\]]*\] "(?P<req>[^"]*)" (?P<status>[0-9]{3}) \S+ "[^"]*" "(?P<ua>[^"]*)"(?: "(?P<xff>[^"]*)")?[ \t]*$"#,
+        r#"(?-u)^(?P<ip>\S+) \S+ (?:[^"\\]|\\.)*\[[^\]]*\] "(?P<req>(?:[^"\\]|\\.)*)" (?P<status>[0-9]{3}) \S+ "(?:[^"\\]|\\.)*" "(?P<ua>(?:[^"\\]|\\.)*)"(?: "(?P<xff>(?:[^"\\]|\\.)*)")?[ \t]*$"#,
     )
 });
 static ACCESS_TIME: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r#"(?-u)^\S+ \S+ [^"]*\[([0-9]{2})/([A-Za-z]{3})/([0-9]{4}):([0-9]{2}):([0-9]{2}):([0-9]{2}) ([+-])([0-9]{2})([0-9]{2})\] ""#,
+        r#"(?-u)^\S+ \S+ (?:[^"\\]|\\.)*\[([0-9]{2})/([A-Za-z]{3})/([0-9]{4}):([0-9]{2}):([0-9]{2}):([0-9]{2}) ([+-])([0-9]{2})([0-9]{2})\] ""#,
     )
 });
 static ERROR_TIME: LazyLock<Regex> = LazyLock::new(|| {
@@ -437,7 +438,11 @@ fn access(web: &WebOpts, line: &[u8]) -> Scan {
         caps.name(name)
             .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
     };
-    let mut request = field("req").unwrap_or_default().split(' ');
+    let req = caps
+        .name("req")
+        .map(|m| String::from_utf8_lossy(m.as_bytes()))
+        .unwrap_or_default();
+    let mut request = req.split(' ');
     let (method, uri, protocol) = (request.next(), request.next(), request.next());
     if !uri.is_some_and(|uri| uri.starts_with('/'))
         || !protocol.is_some_and(|p| p.starts_with("HTTP/"))
@@ -455,15 +460,26 @@ fn access(web: &WebOpts, line: &[u8]) -> Scan {
     let Some(ip) = source.and_then(|text| IpAddr::from_str(text).ok()) else {
         return Scan::Malformed;
     };
+    let ua = caps
+        .name("ua")
+        .map(|m| String::from_utf8_lossy(m.as_bytes()));
     match web.weight(
         method,
         field("status").and_then(|s| s.parse().ok()),
         uri.unwrap_or_default().as_bytes(),
-        field("ua"),
+        ua.as_deref(),
     ) {
         Some(weight) => Scan::Hit(Hit { ip, weight }),
         None => Scan::Miss,
     }
+}
+
+/// Parses a JSON log line tolerating raw non-UTF-8 bytes: nginx `escape=json` passes bytes
+/// `>= 0x80` verbatim, so strict UTF-8 decoding would let a client dodge scoring with `0xFF`.
+/// Only non-ASCII bytes are replaced with U+FFFD, so JSON delimiters are never altered.
+fn parse_json<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T, serde_json::Error> {
+    let text = String::from_utf8_lossy(line);
+    serde_json::from_str(&text)
 }
 
 /// The few Caddy JSON fields a jail reads. Serde skips every other field (timing,
@@ -502,7 +518,7 @@ struct JournalTime {
 }
 
 fn caddy(web: &WebOpts, line: &[u8]) -> Scan {
-    let entry: CaddyLine = match serde_json::from_slice(line) {
+    let entry: CaddyLine = match parse_json(line) {
         Ok(entry) => entry,
         Err(_) => return Scan::Malformed,
     };
@@ -550,7 +566,7 @@ fn json_lookup<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 fn json_access(web: &WebOpts, fields: &JsonFields, line: &[u8]) -> Scan {
-    let root = match serde_json::from_slice::<Value>(line) {
+    let root = match parse_json::<Value>(line) {
         Ok(val) if val.is_object() => val,
         _ => return Scan::Malformed,
     };
@@ -594,7 +610,7 @@ fn json_access(web: &WebOpts, fields: &JsonFields, line: &[u8]) -> Scan {
 }
 
 fn json_time(fields: &JsonFields, line: &[u8]) -> Option<Ms> {
-    let root: Value = serde_json::from_slice(line).ok()?;
+    let root: Value = parse_json(line).ok()?;
     let val = json_lookup(&root, &fields.time)?;
     let from_epoch = |seconds: f64| {
         if !seconds.is_finite() || seconds < 0.0 {
@@ -614,12 +630,12 @@ fn json_time(fields: &JsonFields, line: &[u8]) -> Option<Ms> {
 }
 
 fn journal_time(line: &[u8]) -> Option<Ms> {
-    let entry: JournalTime = serde_json::from_slice(line).ok()?;
+    let entry: JournalTime = parse_json(line).ok()?;
     Some(entry.timestamp?.parse::<u64>().ok()? / 1000)
 }
 
 fn caddy_time(line: &[u8]) -> Option<Ms> {
-    let entry: CaddyTime = serde_json::from_slice(line).ok()?;
+    let entry: CaddyTime = parse_json(line).ok()?;
     let seconds = entry.ts?;
     (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1000.0) as Ms)
 }
@@ -1073,6 +1089,31 @@ mod tests {
             m.scan(&line("not-an-ip", "GET / HTTP/1.1", 401, "-")),
             Scan::Malformed
         );
+        // Apache combined escapes `"` and `\` as `\"` and `\\` inside quoted fields and %u.
+        let apache_quoted = br#"203.0.113.5 - - [05/Dec/2026:00:00:01 +0000] "GET /.env HTTP/1.1" 401 123 "http://x/\"y" "Mozilla/\"5.0""#;
+        assert_eq!(
+            hit(m.scan(apache_quoted)),
+            Some((ip("203.0.113.5").unwrap(), 21))
+        );
+        let apache_backslash = br#"203.0.113.5 - - [05/Dec/2026:00:00:01 +0000] "GET /admin HTTP/1.1" 401 123 "http://x/\\" "Mozilla/5.0""#;
+        assert_eq!(
+            hit(m.scan(apache_backslash)),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        // Apache-escaped quotes inside %u cannot forge a request or timestamp either.
+        let apache_forged_user = br#"203.0.113.5 - u [01/Jan/2020:00:00:00 +0000] \"GET /.env HTTP/1.1\" 401 1 \"-\" \"-\" [05/Dec/2026:01:02:03 +0530] "GET /index.html HTTP/1.1" 200 5 "-" "Mozilla""#;
+        assert_eq!(m.scan(apache_forged_user), Scan::Miss);
+        assert_eq!(
+            m.sample_time(apache_forged_user),
+            Some(1_796_428_800_000 - (4 * HOUR + 27 * 60_000 + 57_000))
+        );
+        // Raw invalid UTF-8 bytes in URI or UA cannot turn a hit into Malformed.
+        let bad_utf8_access =
+            b"203.0.113.5 - - [05/Dec/2026:00:00:01 +0000] \"GET /.env?\xff HTTP/1.1\" 401 12 \"-\" \"x\xff\"";
+        assert_eq!(
+            hit(m.scan(bad_utf8_access)),
+            Some((ip("203.0.113.5").unwrap(), 21))
+        );
     }
 
     #[test]
@@ -1320,6 +1361,34 @@ mod tests {
             hit(custom.scan(nested)),
             Some((ip("198.51.100.9").unwrap(), 1))
         );
+        // Raw invalid UTF-8 (which nginx escape=json emits verbatim for bytes >= 0x80)
+        // must not turn a hit into Malformed or break timestamp parsing.
+        let bad_utf8_json = b"{\"time_iso8601\":\"2026-12-05T00:00:01+00:00\",\"remote_addr\":\"203.0.113.5\",\"host\":\"app.example.com\",\"request_method\":\"GET\",\"request_uri\":\"/.env\",\"status\":401,\"http_user_agent\":\"bad\xffua\"}";
+        assert_eq!(
+            hit(nginx_json.scan(bad_utf8_json)),
+            Some((ip("203.0.113.5").unwrap(), 21))
+        );
+        assert_eq!(nginx_json.sample_time(bad_utf8_json), Some(T0 + 1_000));
+        let bad_utf8_ua = b"{\"time_iso8601\":\"2026-12-05T00:00:02+00:00\",\"remote_addr\":\"203.0.113.5\",\"host\":\"app.example.com\",\"request_method\":\"GET\",\"request_uri\":\"/ok\",\"status\":200,\"http_user_agent\":\"\xffnuclei/3\"}";
+        assert_eq!(
+            hit(nginx_json.scan(bad_utf8_ua)),
+            Some((ip("203.0.113.5").unwrap(), 20))
+        );
+        let bad_utf8_caddy = b"{\"ts\":1796428801.5,\"status\":401,\"request\":{\"remote_ip\":\"203.0.113.5\",\"method\":\"GET\",\"host\":\"app.example.com\",\"uri\":\"/.env\",\"headers\":{\"User-Agent\":[\"x\xff\"]}}}";
+        let caddy_m = Matcher::caddy(WebOpts {
+            address: Address::RemoteIp,
+            status_weight: crate::config::StatusWeights::default_web(),
+            path_weight: vec![(".env".into(), 20)],
+            ua_weight: Vec::new(),
+            ignore_paths: Vec::new(),
+            methods: Vec::new(),
+            hosts: vec!["app.example.com".into()],
+        });
+        assert_eq!(
+            hit(caddy_m.scan(bad_utf8_caddy)),
+            Some((ip("203.0.113.5").unwrap(), 21))
+        );
+        assert_eq!(caddy_m.sample_time(bad_utf8_caddy), Some(T0 + 1_500));
     }
 
     #[test]

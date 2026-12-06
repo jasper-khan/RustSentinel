@@ -8,7 +8,7 @@
 set -euo pipefail
 
 REPO="jasper-khan/RustSentinel"
-VERSION="1.0.2"
+VERSION="1.1.0"
 TARGET="x86_64-unknown-linux-musl"
 NAME="rustsentinel-$VERSION-$TARGET"
 BASE="https://github.com/$REPO/releases/download/v$VERSION"

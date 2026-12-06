@@ -3,6 +3,32 @@
 All notable changes to RustSentinel. The format follows Keep a Changelog; the project uses
 semantic versioning once the 1.0 line starts.
 
+## 1.1.0 - 2026-12-06
+
+Lightweight web protection upgrade: UDP/HTTP3 port bans, scanner/CC scoring, generic JSON
+access logs, and parser hardening. Existing `1.0.x` configs and `state.json` files upgrade
+in place; rolling back to `1.0.x` after enabling `udp_ports` or new config keys requires
+restoring pre-upgrade config and state backups (see README).
+
+- Port scopes now accept `udp_ports` alongside or instead of TCP `ports` (e.g.
+  `ports = [80, 443]` + `udp_ports = [443]` for HTTP/3 QUIC), sharing one IPv4/IPv6 nft
+  set per scope and verifying both `tcp dport` and `udp dport` rule signatures on reconcile.
+- Web presets (`nginx_access`, `caddy`, `json_access`) share expanded scoring:
+  - `status_weight` accepts exact codes (`401`, `429`), classes (`1xx`–`5xx`) and wildcard
+    (`*`) with precedence exact > class > `*`; defaults now include `429 = 2`.
+  - `path_weight` expands zero-overlap default probes (`.env`, `.git`, `/.svn`, `/.hg`,
+    `/.aws`, `.ds_store`, `../`) and `ua_weight` adds 16 built-in scanner UAs (`sqlmap`,
+    `nikto`, `nuclei`, `masscan`, `zgrab`, `gobuster`, `dirbuster`, `ffuf`, `feroxbuster`,
+    `wfuzz`, `acunetix`, `wpscan`, `nessus`, `openvas`, `w3af`, `nmap`), both merging with
+    user overrides (`= 0` disables a default entry; `""` in `ua_weight` scores missing/`-` UAs).
+  - `ignore_paths` (`/prefix` or `.ext`) skips status scoring for normal static assets
+    without letting malicious paths or scanner UAs bypass scoring; `methods` filters by HTTP
+    method; `normalize_path` decodes `%XX` up to 3 rounds and normalizes `\` and `//`.
+- Added `preset = "json_access"` with Nginx `escape=json` defaults, `hosts` filtering, and
+  optional `[jail.<name>.fields]` (including dot-separated paths) for custom JSON gateways.
+- Hardened JSON and combined access-log parsers against raw invalid UTF-8 bytes (such as
+  `0xFF` emitted verbatim by nginx `escape=json`) and backslash-escaped quotes (`\"`/`\\`).
+
 ## 1.0.2 - 2026-12-06
 
 Static musl release, status visibility and parser hardening; no configuration change is required.

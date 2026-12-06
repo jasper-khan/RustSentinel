@@ -715,6 +715,25 @@ else
 fi
 rb unban "$C" >/dev/null
 
+# Raw non-UTF-8 byte (0xFF) in User-Agent: nginx escape=json passes bytes >= 0x80 verbatim,
+# so json_access must tolerate invalid UTF-8 and still ban instead of marking it Malformed.
+ip netns exec "$ATK" perl -MIO::Socket::INET -e '
+    my $s = IO::Socket::INET->new(LocalAddr => $ARGV[0], PeerAddr => $ARGV[1], PeerPort => $ARGV[2], Proto => "tcp", Timeout => 3) or die $!;
+    print $s "GET /.env HTTP/1.1\r\nHost: app.test\r\nUser-Agent: bad\xffua\r\nConnection: close\r\n\r\n";
+    local $/; <$s>;
+' "$C" "$SUT4" "$DIRECT"
+if wait_for 'test "$(elem_left s4_8081_u8443 '"$C"')" != absent' 8; then
+    pass "invalid UTF-8 (0xFF) in User-Agent does not bypass json_access"
+else
+    fail "invalid UTF-8 in User-Agent bypassed json_access"; tail -n 5 "$WORK/nginx-json.log"; tail -n 5 "$DAEMON_LOG"
+fi
+rb unban "$C" >/dev/null
+
+# Backslash-escaped quotes inside quoted fields must not turn an access line into Malformed.
+printf '203.0.113.9 - - [05/Dec/2026:03:00:00 +0000] "GET /.env HTTP/1.1" 401 12 "http://x/\\"y" "Mozilla/\\"5.0"\n' >"$WORK/escaped-quote.log"
+runuser -u user -- "$BIN" test -c "$CFG" --jail web "$WORK/escaped-quote.log" >"$WORK/escaped-quote.out" 2>&1
+check "backslash-escaped quotes in combined log still score and ban" grep -q "would ban 1 time(s), 1 address(es)" "$WORK/escaped-quote.out"
+
 echo "== teardown =="
 check "state and kernel still agree" status_says "0 difference(s) between state and kernel"
 rb_stop
