@@ -120,20 +120,31 @@ pub fn rules(scopes: &[Scope]) -> Vec<String> {
         format!("{head} ip6 saddr @{ALLOW_V6} return"),
     ];
     for scope in scopes {
-        let ports = match scope {
-            Scope::All => String::new(),
-            Scope::Tcp(ports) => format!(
-                "tcp dport {{ {} }} ",
-                ports
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
         let (v4, v6) = scope.set_names();
-        rules.push(format!("{head} {ports}ip saddr @{v4} counter drop"));
-        rules.push(format!("{head} {ports}ip6 saddr @{v6} counter drop"));
+        match scope {
+            Scope::All => {
+                rules.push(format!("{head} ip saddr @{v4} counter drop"));
+                rules.push(format!("{head} ip6 saddr @{v6} counter drop"));
+            }
+            Scope::Ports { tcp, udp } => {
+                for (proto, ports) in [("tcp", tcp.as_slice()), ("udp", udp.as_slice())] {
+                    if ports.is_empty() {
+                        continue;
+                    }
+                    let list = ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rules.push(format!(
+                        "{head} {proto} dport {{ {list} }} ip saddr @{v4} counter drop"
+                    ));
+                    rules.push(format!(
+                        "{head} {proto} dport {{ {list} }} ip6 saddr @{v6} counter drop"
+                    ));
+                }
+            }
+        }
     }
     rules
 }
@@ -169,25 +180,45 @@ fn rule_signatures(scopes: &[Scope]) -> Vec<RuleSignature> {
         ),
     ];
     for scope in scopes {
-        let ports: String = match scope {
-            Scope::All => String::new(),
-            Scope::Tcp(ports) => ports
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        };
         let (v4, v6) = scope.set_names();
-        let mut v4_rule = Vec::new();
-        let mut v6_rule = Vec::new();
-        if !ports.is_empty() {
-            v4_rule.push(eq("payload", "tcp", "dport", &ports));
-            v6_rule.push(eq("payload", "tcp", "dport", &ports));
+        match scope {
+            Scope::All => {
+                signatures.push((
+                    vec![eq("payload", "ip", "saddr", &format!("@{v4}"))],
+                    "drop".to_string(),
+                ));
+                signatures.push((
+                    vec![eq("payload", "ip6", "saddr", &format!("@{v6}"))],
+                    "drop".to_string(),
+                ));
+            }
+            Scope::Ports { tcp, udp } => {
+                for (proto, ports) in [("tcp", tcp.as_slice()), ("udp", udp.as_slice())] {
+                    if ports.is_empty() {
+                        continue;
+                    }
+                    let list = ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    signatures.push((
+                        vec![
+                            eq("payload", proto, "dport", &list),
+                            eq("payload", "ip", "saddr", &format!("@{v4}")),
+                        ],
+                        "drop".to_string(),
+                    ));
+                    signatures.push((
+                        vec![
+                            eq("payload", proto, "dport", &list),
+                            eq("payload", "ip6", "saddr", &format!("@{v6}")),
+                        ],
+                        "drop".to_string(),
+                    ));
+                }
+            }
         }
-        v4_rule.push(eq("payload", "ip", "saddr", &format!("@{v4}")));
-        v6_rule.push(eq("payload", "ip6", "saddr", &format!("@{v6}")));
-        signatures.push((v4_rule, "drop".to_string()));
-        signatures.push((v6_rule, "drop".to_string()));
     }
     signatures
 }
@@ -1015,6 +1046,37 @@ mod tests {
                 .unwrap()
                 .rules_ok
         );
+    }
+
+    #[test]
+    fn tcp_and_udp_port_scopes_share_sets_and_verify_both_protocols() {
+        let scope = Scope::tcp_udp(vec![80, 443], vec![443]).unwrap();
+        let generated = rules(std::slice::from_ref(&scope));
+        assert!(generated
+            .contains(&"add rule inet rustsentinel prerouting tcp dport { 80, 443 } ip saddr @s4_80_443_u443 counter drop".to_string()));
+        assert!(generated
+            .contains(&"add rule inet rustsentinel prerouting tcp dport { 80, 443 } ip6 saddr @s6_80_443_u443 counter drop".to_string()));
+        assert!(generated
+            .contains(&"add rule inet rustsentinel prerouting udp dport { 443 } ip saddr @s4_80_443_u443 counter drop".to_string()));
+        assert!(generated
+            .contains(&"add rule inet rustsentinel prerouting udp dport { 443 } ip6 saddr @s6_80_443_u443 counter drop".to_string()));
+        let sigs = rule_signatures(std::slice::from_ref(&scope));
+        let udp_rule: Value = serde_json::from_str(
+            r#"{"expr":[
+                {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":443}},
+                {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_80_443_u443"}},
+                {"counter":null},
+                {"drop":null}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(sigs.contains(&rule_signature(&udp_rule).unwrap()));
+        // A pure UDP scope creates only UDP rules and uses the `u` set prefix.
+        let udp_only = Scope::udp_ports(vec![443]).unwrap();
+        let udp_rules = rules(&[udp_only]);
+        assert!(udp_rules.iter().all(|r| !r.contains("tcp dport")));
+        assert!(udp_rules
+            .contains(&"add rule inet rustsentinel prerouting udp dport { 443 } ip saddr @s4_u443 counter drop".to_string()));
     }
 
     #[test]

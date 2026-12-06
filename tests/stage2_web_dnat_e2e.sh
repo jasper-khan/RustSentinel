@@ -54,6 +54,7 @@ printf 'authenticated\n' >"$WORK/www/secure.html"
 printf 'limited\n' >"$WORK/www/limited.html"
 printf 'tester:%s\n' "$(openssl passwd -apr1 secret)" >"$WORK/htpasswd"
 : >"$WORK/nginx-access.log"
+: >"$WORK/nginx-json.log"
 : >"$WORK/nginx-direct-error.log"
 : >"$WORK/nginx-proxy-access.log"
 : >"$WORK/nginx-proxy-error.log"
@@ -70,7 +71,9 @@ error_log $WORK/nginx-direct-error.log info;
 events { worker_connections 256; }
 http {
     log_format combined_xff '\$remote_addr - \$remote_user [\$time_local] "\$request" \$status \$body_bytes_sent "\$http_referer" "\$http_user_agent" "\$http_x_forwarded_for"';
+    log_format json_access escape=json '{"time_iso8601":"\$time_iso8601","remote_addr":"\$remote_addr","http_x_forwarded_for":"\$http_x_forwarded_for","host":"\$host","request_method":"\$request_method","request_uri":"\$request_uri","status":\$status,"http_user_agent":"\$http_user_agent"}';
     access_log $WORK/nginx-access.log combined_xff;
+    access_log $WORK/nginx-json.log json_access;
     limit_req_zone \$binary_remote_addr zone=one:1m rate=1r/s;
     server {
         listen 10.200.99.1:$DIRECT;
@@ -82,6 +85,8 @@ http {
             try_files /secure.html =404;
         }
         location = /ok { return 200 "ok\n"; }
+        location = /api/busy { return 200 "busy\n"; }
+        location = /assets/app.js { return 200 "console.log(1)\n"; }
         location = /wp-login.php { return 200 "wp\n"; }
         location = /limited { limit_req zone=one burst=1 nodelay; try_files /limited.html =404; }
         location / { return 404; }
@@ -202,8 +207,25 @@ CADDY_DIRECT_PID=$!
 env HOME="$WORK/caddy" XDG_CONFIG_HOME="$WORK/caddy/config" XDG_DATA_HOME="$WORK/caddy/data" \
     ip netns exec "$SUT" setsid nohup /usr/bin/caddy run --config "$WORK/Caddyfile.proxy" --adapter caddyfile >>"$WORK/caddy-proxy.out" 2>&1 </dev/null &
 CADDY_PROXY_PID=$!
+UDP_PORT=8443
+ip netns exec "$SUT" setsid nohup perl -MIO::Socket::INET -e '
+    my $s = IO::Socket::INET->new(LocalAddr => "'"$SUT4"'", LocalPort => '"$UDP_PORT"', Proto => "udp", ReuseAddr => 1) or die $!;
+    while (my $peer = $s->recv(my $buf, 128)) { $s->send("pong\n", 0, $peer); }
+' >>"$WORK/udp-echo.out" 2>&1 </dev/null &
+UDP_ECHO_PID=$!
+udp_ping() {
+    local src=$1
+    ip netns exec "$ATK" perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => $ARGV[0], PeerAddr => $ARGV[1], PeerPort => $ARGV[2], Proto => "udp") or exit 2;
+        $s->send("ping\n");
+        my $rin = ""; vec($rin, fileno($s), 1) = 1;
+        exit(1) unless select($rin, undef, undef, 0.5) > 0;
+        $s->recv(my $buf, 64);
+        exit($buf eq "pong\n" ? 0 : 1);
+    ' "$src" "$SUT4" "$UDP_PORT"
+}
 web_stop() {
-    local pid pids=("${NGINX_DIRECT:-}" "${NGINX_PROXY:-}" "${NGINX_EDGE:-}" "${NGINX_DST:-}" "${CADDY_DIRECT_PID:-}" "${CADDY_PROXY_PID:-}")
+    local pid pids=("${NGINX_DIRECT:-}" "${NGINX_PROXY:-}" "${NGINX_EDGE:-}" "${NGINX_DST:-}" "${CADDY_DIRECT_PID:-}" "${CADDY_PROXY_PID:-}" "${UDP_ECHO_PID:-}")
     for pid in "${pids[@]}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null; done
     for pid in "${pids[@]}"; do [ -n "$pid" ] && wait "$pid" 2>/dev/null; done
     return 0
@@ -328,6 +350,21 @@ mode = "report_only"
 ports = [8083]
 window = "1m"
 threshold = 2
+ban_time = "60s"
+ban_time_factor = 1.0
+
+[jail.nginx_json]
+enabled = true
+preset = "json_access"
+log = "$WORK/nginx-json.log"
+mode = "enforce"
+ports = [8081]
+udp_ports = [8443]
+hosts = ["app.test"]
+status_weight = { "*" = 1 }
+ignore_paths = ["/assets/", ".js"]
+window = "1m"
+threshold = 4
 ban_time = "60s"
 ban_time_factor = 1.0
 EOF
@@ -632,6 +669,51 @@ bad_config unknown 'unknown field' <<EOF
 $BASE_JAIL
 bogus = 1
 EOF
+
+echo "== 10. json_access, hosts, ignore_paths, CC, scanner UA, multi-decode, and UDP drop =="
+check "UDP port $UDP_PORT answers before any ban" udp_ping "$D"
+for _ in 1 2 3 4 5 6; do hit "$D" "http://$SUT4:$DIRECT/api/busy" -H "Host: other.test"; done
+sleep 0.5
+check "json_access ignores requests for other hosts" status_lacks "$D"
+for _ in 1 2 3 4 5 6; do hit "$D" "http://$SUT4:$DIRECT/assets/app.js" -H "Host: app.test"; done
+sleep 0.5
+check "ignore_paths spares static assets under wildcard CC status_weight" status_lacks "$D"
+for _ in 1 2 3 4; do hit "$D" "http://$SUT4:$DIRECT/api/busy" -H "Host: app.test"; done
+if wait_for 'test "$(elem_left s4_8081_u8443 '"$D"')" != absent' 8; then
+    pass "four dynamic requests to app.test ban $D in shared TCP+UDP set"
+else
+    fail "CC requests did not ban $D"; tail -n 5 "$WORK/nginx-json.log"; tail -n 5 "$DAEMON_LOG"
+fi
+check "status attributes the ban to nginx_json with tcp+udp scope" status_has "$D" nginx_json "tcp:8081;udp:8443" 1
+check "TCP $DIRECT is dropped for $D" test "$(code "$D" "http://$SUT4:$DIRECT/ok" -H "Host: app.test")" = 000
+if ! udp_ping "$D"; then
+    pass "UDP $UDP_PORT packets from $D are dropped by nft (HTTP/3 parity)"
+else
+    fail "UDP $UDP_PORT still answered banned $D"
+fi
+check "UDP $UDP_PORT still answers whitelisted $WHITE" udp_ping "$WHITE"
+check "SSH on 2222 still answers $D while web TCP+UDP is banned" ssh_try "nosuch@$SUT4" "$D"
+check "kernel rules match TCP+UDP signatures with zero drift" status_says "0 difference(s) between state and kernel"
+rb unban "$D" >/dev/null
+check "after unban TCP $DIRECT answers $D again" test "$(code "$D" "http://$SUT4:$DIRECT/ok" -H "Host: app.test")" = 200
+check "after unban UDP $UDP_PORT answers $D again" udp_ping "$D"
+
+# Scanner UA and double-encoded path must still ban even when hitting an ignored static path.
+hit "$C" "http://$SUT4:$DIRECT/assets/app.js" -H "Host: app.test" -A "sqlmap/1.8"
+if wait_for 'test "$(elem_left s4_8081_u8443 '"$C"')" != absent' 8; then
+    pass "default scanner UA bans $C immediately even on ignored /assets/app.js"
+else
+    fail "scanner UA did not ban $C"; tail -n 5 "$WORK/nginx-json.log"
+fi
+rb unban "$C" >/dev/null
+
+hit "$C" "http://$SUT4:$DIRECT/%252eenv" -H "Host: app.test"
+if wait_for 'test "$(elem_left s4_8081_u8443 '"$C"')" != absent' 8; then
+    pass "double-encoded /%252eenv bans $C immediately"
+else
+    fail "double-encoded /%252eenv did not ban $C"; tail -n 5 "$WORK/nginx-json.log"
+fi
+rb unban "$C" >/dev/null
 
 echo "== teardown =="
 check "state and kernel still agree" status_says "0 difference(s) between state and kernel"

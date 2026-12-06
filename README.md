@@ -163,16 +163,19 @@ Each `[jail.<name>]`:
 
 | key | required | meaning |
 | --- | --- | --- |
-| `preset` | yes | `sshd`, `nginx_access`, `nginx_limit_req`, `caddy` or `custom` |
+| `preset` | yes | `sshd`, `nginx_access`, `nginx_limit_req`, `caddy`, `json_access` or `custom` |
 | `log` or `journal` | one | a regular file, or a systemd unit name |
 | `window`, `threshold`, `ban_time` | yes | sliding window, weighted score to ban, first ban duration |
 | `mode` | web: `report_only` | `report_only` logs matches only; `enforce` bans. `sshd` defaults to `enforce` |
-| `scope` or `ports` | one | `scope = "all"`, or `ports = [8080, 443]` for TCP entry ports |
+| `scope` or `ports`/`udp_ports` | one | `scope = "all"`, or TCP `ports` and/or UDP `udp_ports` (e.g. `udp_ports = [443]` for HTTP/3) |
 | `ban_time_factor`, `ban_time_max` | no | exponential back-off, default `2.0` / `7d` |
 | `track_capacity` | no | addresses scored per jail, default 10000 |
 | `address` | web only, `remote_ip` | `remote_ip` or `client_ip` (see below) |
-| `status_weight`, `path_weight` | web only | HTTP status and URI fragments that score; 404 is off by default |
-| `hosts` | Caddy only | only these `Host` values belong to the jail |
+| `status_weight` | web only | exact codes (`401`, `429`), classes (`4xx`, `5xx`), or `*` (exact > class > `*`); replaces defaults |
+| `path_weight`, `ua_weight` | web only | normalized path and case-insensitive User-Agent fragments; merges with defaults (`= 0` disables) |
+| `ignore_paths`, `methods` | web only | static `/prefix` or `.ext` paths skipped for status scoring; optional HTTP method filter |
+| `hosts` | `caddy`, `json_access` | only these `Host` values belong to the jail |
+| `[jail.<name>.fields]` | `json_access` | optional JSON field path overrides (`remote_ip`, `client_ip`, `status`, `uri`, `method`, `host`, `ua`, `time`) |
 | `[[jail.<name>.rules]]` | custom | `pattern` with a required `(?P<ip>...)`, and `weight` |
 
 The presets read:
@@ -184,11 +187,20 @@ The presets read:
   hosts with password auth disabled, `sshd_scan = true` additionally counts `Invalid user ...`,
   `Connection closed by ... [preauth]` and `maximum authentication attempts exceeded ...`; it
   can add one hit per connection.
-- `nginx_access`: the combined format plus a trailing `"$http_x_forwarded_for"`; 401/403
-  score one, `.env` and `.git` in the path score 20, ordinary 404 scores nothing.
+- `nginx_access`: standard Nginx or Apache `combined` logs (plus an optional trailing
+  `"$http_x_forwarded_for"`). By default `401=1`, `403=1`, `429=2`; high-signal paths
+  (`.env`, `.git`, `/.svn`, `/.hg`, `/.aws`, `.ds_store`, `../`) and 16 pure scanner UAs
+  (`sqlmap`, `nikto`, `nuclei`, `masscan`, `zgrab`, `gobuster`, `dirbuster`, `ffuf`,
+  `feroxbuster`, `wfuzz`, `acunetix`, `wpscan`, `nessus`, `openvas`, `w3af`, `nmap`) score
+  20; ordinary 404 scores nothing. Paths are query-stripped, percent-decoded up to 3 rounds,
+  lowercased, and normalized (`\` → `/`, `//` → `/`).
 - `nginx_limit_req`: `limiting requests ... client: ADDR` lines from the error log.
 - `caddy`: JSON access records; `request.remote_ip` by default, `request.client_ip` when
-  Caddy is behind a trusted proxy that sets it.
+  Caddy is behind a trusted proxy that sets it. Shares the same `WebOpts` scoring as above.
+- `json_access`: generic JSON access log sharing `WebOpts` and `hosts`. Defaults match an
+  Nginx `escape=json` format (`remote_addr`, `http_x_forwarded_for`, `status`, `request_uri`,
+  `request_method`, `host`, `http_user_agent`, `time_iso8601`), and `[jail.<name>.fields]`
+  overrides any key (including dot-separated paths) for Traefik or custom gateways.
 - `custom`: named byte regexes over the line.
 
 `rustsentinel test -c FILE --jail NAME SAMPLE` replays a sample through the same matcher and
@@ -227,7 +239,8 @@ List the port clients connect to, not the container's port after translation:
 ports = [8080]          # clients reach 10.0.0.1:8080, DNAT sends it to 10.0.0.2:80
 ```
 
-A ban on `ports = [8080]` drops only TCP to 8080. SSH on 2222 and another web port on 8081
+A ban on `ports = [8080]` drops only TCP to 8080; add `udp_ports = [443]` when HTTP/3 (QUIC)
+is enabled so both TCP and UDP share the same IP set. SSH on 2222 and another web port on 8081
 stay reachable; a `scope = "all"` ban drops every protocol and port for that address.
 
 ### Rotation
@@ -307,7 +320,7 @@ threshold = 30
 ban_time = "10m"
 ```
 
-Caddy JSON access log:
+Caddy JSON access log (covering both TCP and HTTP/3 UDP 443):
 
 ```toml
 [jail.caddy]
@@ -315,11 +328,31 @@ enabled = true
 preset = "caddy"
 log = "/var/log/caddy/access.log"
 mode = "enforce"
-ports = [443]
+ports = [80, 443]
+udp_ports = [443]
 window = "1m"
 threshold = 10
 ban_time = "10m"
 # hosts = ["example.com"]
+# ignore_paths = ["/assets/", ".css", ".js", ".png", ".svg", ".woff2", "/favicon.ico"]
+```
+
+Nginx JSON access log (`escape=json`) with host filtering and static-asset-safe CC throttling:
+
+```toml
+[jail.nginx_json]
+enabled = true
+preset = "json_access"
+log = "/var/log/nginx/access.json"
+mode = "report_only"
+ports = [80, 443]
+udp_ports = [443]
+window = "10s"
+threshold = 120
+ban_time = "10m"
+hosts = ["example.com"]
+status_weight = { "*" = 1, "404" = 3 }
+ignore_paths = ["/assets/", "/static/", ".css", ".js", ".png", ".svg", ".woff2", "/favicon.ico"]
 ```
 
 Behind a CDN keep it reporting only: the origin sees the CDN edge, not the client.

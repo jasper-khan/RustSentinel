@@ -953,11 +953,14 @@ mod tests {
         let (tx, _rx) = sync_channel(4);
         let matcher = Matcher::nginx_access(WebOpts {
             address: Address::RemoteIp,
-            status_weight: WebOpts::DEFAULT_STATUS.into(),
+            status_weight: crate::config::StatusWeights::default_web(),
             path_weight: WebOpts::DEFAULT_PATHS
                 .iter()
                 .map(|(p, w)| ((*p).to_string(), *w))
                 .collect(),
+            ua_weight: Vec::new(),
+            ignore_paths: Vec::new(),
+            methods: Vec::new(),
             hosts: Vec::new(),
         });
         let stats: Arc<SourceStats> = Arc::default();

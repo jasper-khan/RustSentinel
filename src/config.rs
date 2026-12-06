@@ -51,27 +51,50 @@ pub enum Address {
     ClientIp,
 }
 
-/// What a ban covers: every protocol and port, or the listed TCP ports as seen before any DNAT.
+/// What a ban covers: every protocol and port, or the listed TCP/UDP ports as seen before any DNAT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     All,
-    Tcp(Vec<u16>),
+    Ports { tcp: Vec<u16>, udp: Vec<u16> },
+}
+
+fn validate_port_list(ports: Vec<u16>, field: &str, proto: &str) -> Result<Vec<u16>, String> {
+    if ports.is_empty() || ports.len() > 16 {
+        return Err(format!("`{field}`: give between 1 and 16 {proto} ports"));
+    }
+    if ports.contains(&0) {
+        return Err(format!("`{field}`: 0 is not a {proto} port"));
+    }
+    let mut sorted = ports;
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(format!("`{field}`: {:?} repeats a port", sorted));
+    }
+    Ok(sorted)
 }
 
 impl Scope {
     pub fn ports(ports: Vec<u16>) -> Result<Scope, String> {
-        if ports.is_empty() || ports.len() > 16 {
-            return Err("`ports`: give between 1 and 16 TCP ports".into());
+        Ok(Scope::Ports {
+            tcp: validate_port_list(ports, "ports", "TCP")?,
+            udp: Vec::new(),
+        })
+    }
+
+    pub fn udp_ports(ports: Vec<u16>) -> Result<Scope, String> {
+        Ok(Scope::Ports {
+            tcp: Vec::new(),
+            udp: validate_port_list(ports, "udp_ports", "UDP")?,
+        })
+    }
+
+    pub fn tcp_udp(tcp: Vec<u16>, udp: Vec<u16>) -> Result<Scope, String> {
+        let tcp = validate_port_list(tcp, "ports", "TCP")?;
+        let udp = validate_port_list(udp, "udp_ports", "UDP")?;
+        if tcp.len() + udp.len() > 16 {
+            return Err("`ports`/`udp_ports`: give at most 16 ports in total".into());
         }
-        if ports.contains(&0) {
-            return Err("`ports`: 0 is not a TCP port".into());
-        }
-        let mut sorted = ports;
-        sorted.sort_unstable();
-        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(format!("`ports`: {:?} repeats a port", sorted));
-        }
-        Ok(Scope::Tcp(sorted))
+        Ok(Scope::Ports { tcp, udp })
     }
 
     /// How the scope is written in the state file. Kernel set names derive from it, never
@@ -79,7 +102,12 @@ impl Scope {
     pub fn id(&self) -> String {
         match self {
             Scope::All => "all".into(),
-            Scope::Tcp(ports) => format!("tcp:{}", join(ports)),
+            Scope::Ports { tcp, udp } => match (tcp.is_empty(), udp.is_empty()) {
+                (false, true) => format!("tcp:{}", join(tcp)),
+                (true, false) => format!("udp:{}", join(udp)),
+                (false, false) => format!("tcp:{};udp:{}", join(tcp), join(udp)),
+                (true, true) => unreachable!("a port scope always has at least one port"),
+            },
         }
     }
 
@@ -88,24 +116,41 @@ impl Scope {
         if id == "all" {
             return Some(Scope::All);
         }
-        let ports = id
-            .strip_prefix("tcp:")?
-            .split(',')
-            .map(|port| port.parse::<u16>().ok())
-            .collect::<Option<Vec<u16>>>()?;
-        let scope = Scope::ports(ports).ok()?;
+        let parse_list = |text: &str| {
+            text.split(',')
+                .map(|port| port.parse::<u16>().ok())
+                .collect::<Option<Vec<u16>>>()
+        };
+        let scope = if let Some((tcp_part, udp_part)) = id.split_once(';') {
+            let tcp = parse_list(tcp_part.strip_prefix("tcp:")?)?;
+            let udp = parse_list(udp_part.strip_prefix("udp:")?)?;
+            Scope::tcp_udp(tcp, udp).ok()?
+        } else if let Some(tcp_part) = id.strip_prefix("tcp:") {
+            Scope::ports(parse_list(tcp_part)?).ok()?
+        } else {
+            let udp_part = id.strip_prefix("udp:")?;
+            Scope::udp_ports(parse_list(udp_part)?).ok()?
+        };
         (scope.id() == id).then_some(scope)
     }
 
     /// The `(ipv4, ipv6)` kernel set names for this scope.
     pub fn set_names(&self) -> (String, String) {
-        let suffix = match self {
-            Scope::All => "all".into(),
-            Scope::Tcp(ports) => ports
+        let join_u = |ports: &[u16]| {
+            ports
                 .iter()
                 .map(u16::to_string)
                 .collect::<Vec<_>>()
-                .join("_"),
+                .join("_")
+        };
+        let suffix = match self {
+            Scope::All => "all".into(),
+            Scope::Ports { tcp, udp } => match (tcp.is_empty(), udp.is_empty()) {
+                (false, true) => join_u(tcp),
+                (true, false) => format!("u{}", join_u(udp)),
+                (false, false) => format!("{}_u{}", join_u(tcp), join_u(udp)),
+                (true, true) => unreachable!("a port scope always has at least one port"),
+            },
         };
         (format!("s4_{suffix}"), format!("s6_{suffix}"))
     }
@@ -118,20 +163,24 @@ impl Scope {
         if suffix == "all" {
             return Some(Scope::All);
         }
-        let ports = suffix
-            .split('_')
-            .map(|port| port.parse::<u16>().ok())
-            .collect::<Option<Vec<u16>>>()?;
-        let scope = Scope::ports(ports).ok()?;
+        let parse_list = |text: &str| {
+            text.split('_')
+                .map(|port| port.parse::<u16>().ok())
+                .collect::<Option<Vec<u16>>>()
+        };
+        let scope = if let Some(udp_part) = suffix.strip_prefix('u') {
+            Scope::udp_ports(parse_list(udp_part)?).ok()?
+        } else if let Some((tcp_part, udp_part)) = suffix.split_once("_u") {
+            Scope::tcp_udp(parse_list(tcp_part)?, parse_list(udp_part)?).ok()?
+        } else {
+            Scope::ports(parse_list(suffix)?).ok()?
+        };
         let (_, v6) = scope.set_names();
         (v6 == format!("s6_{suffix}")).then_some(scope)
     }
 
     pub fn label(&self) -> String {
-        match self {
-            Scope::All => "all".into(),
-            Scope::Tcp(ports) => format!("tcp:{}", join(ports)),
-        }
+        self.id()
     }
 }
 
@@ -165,40 +214,251 @@ pub struct CustomRule {
     pub weight: u32,
 }
 
-/// Options shared by the access-log presets (`nginx_access`, `caddy`).
+/// HTTP status weights: exact codes (`401`), classes (`4xx`) and wildcard (`*`).
+/// Exact beats class, which beats `*` — one request takes only its most specific status score.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusWeights {
+    pub exact: BTreeMap<u16, u32>,
+    /// Status class `1..=5` for `"1xx"`..`"5xx"`.
+    pub class: BTreeMap<u8, u32>,
+    /// Wildcard `"*"` for any valid status code.
+    pub any: Option<u32>,
+}
+
+impl StatusWeights {
+    pub fn default_web() -> StatusWeights {
+        StatusWeights {
+            exact: WebOpts::DEFAULT_STATUS.into(),
+            class: BTreeMap::new(),
+            any: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_exact(entries: &[(u16, u32)]) -> StatusWeights {
+        StatusWeights {
+            exact: entries.iter().copied().collect(),
+            class: BTreeMap::new(),
+            any: None,
+        }
+    }
+
+    pub fn parse(entries: &BTreeMap<String, u32>) -> Result<StatusWeights, String> {
+        let mut weights = StatusWeights::default();
+        for (raw_key, weight) in entries {
+            let key = raw_key.trim().to_ascii_lowercase();
+            let weight = checked_weight(*weight, "status_weight")?;
+            if key == "*" {
+                weights.any = Some(weight);
+            } else if let Some(digit) = key
+                .strip_suffix("xx")
+                .filter(|prefix| prefix.len() == 1)
+                .and_then(|prefix| prefix.bytes().next())
+                .filter(|b| (b'1'..=b'5').contains(b))
+            {
+                weights.class.insert(digit - b'0', weight);
+            } else if let Some(code) = key
+                .parse::<u16>()
+                .ok()
+                .filter(|status| (100..=599).contains(status))
+            {
+                weights.exact.insert(code, weight);
+            } else {
+                return Err(format!(
+                    "`status_weight`: {raw_key:?} is not an HTTP status code, 1xx-5xx class or \"*\""
+                ));
+            }
+        }
+        Ok(weights)
+    }
+
+    pub fn weight_for(&self, status: Option<u16>) -> u32 {
+        let Some(code) = status else {
+            return 0;
+        };
+        if let Some(&weight) = self.exact.get(&code) {
+            return weight;
+        }
+        let class = (code / 100) as u8;
+        if let Some(&weight) = self.class.get(&class) {
+            return weight;
+        }
+        self.any.unwrap_or(0)
+    }
+
+    pub fn is_wildcard(&self) -> bool {
+        self.any.is_some()
+    }
+
+    pub fn format_entries(&self) -> String {
+        let mut parts: Vec<String> = self
+            .exact
+            .iter()
+            .map(|(status, weight)| format!("{status}={weight}"))
+            .collect();
+        parts.extend(
+            self.class
+                .iter()
+                .map(|(class, weight)| format!("{class}xx={weight}")),
+        );
+        if let Some(weight) = self.any {
+            parts.push(format!("*={weight}"));
+        }
+        parts.join(" ")
+    }
+}
+
+/// JSON field paths for `preset = "json_access"` (dot-separated for nested objects).
+/// Defaults match a standard Nginx `escape=json` access log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonFields {
+    pub remote_ip: String,
+    pub client_ip: String,
+    pub status: String,
+    pub uri: String,
+    pub method: String,
+    pub host: String,
+    pub ua: String,
+    pub time: String,
+}
+
+impl Default for JsonFields {
+    fn default() -> Self {
+        JsonFields {
+            remote_ip: "remote_addr".into(),
+            client_ip: "http_x_forwarded_for".into(),
+            status: "status".into(),
+            uri: "request_uri".into(),
+            method: "request_method".into(),
+            host: "host".into(),
+            ua: "http_user_agent".into(),
+            time: "time_iso8601".into(),
+        }
+    }
+}
+
+/// Options shared by the access-log presets (`nginx_access`, `caddy`, `json_access`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebOpts {
     pub address: Address,
-    /// Weight per HTTP status.
-    pub status_weight: BTreeMap<u16, u32>,
-    /// Weight per string found anywhere in the (decoded, lower-cased) URI path.
+    /// Weight per HTTP status, status class (`4xx`) or wildcard (`*`).
+    pub status_weight: StatusWeights,
+    /// Weight per string found anywhere in the (decoded, normalized, lower-cased) URI path.
     pub path_weight: Vec<(String, u32)>,
+    /// Weight per case-insensitive User-Agent substring; `""` matches a missing or `"-"` UA.
+    pub ua_weight: Vec<(String, u32)>,
+    /// Normalized path prefixes (`/assets/`, `/favicon.ico`) or extension suffixes (`.js`, `.css`)
+    /// whose status score is skipped when neither `path_weight` nor `ua_weight` fired.
+    pub ignore_paths: Vec<String>,
+    /// When not empty, only these uppercase HTTP methods belong to the jail.
+    pub methods: Vec<String>,
     /// When not empty, only these Host values belong to the jail.
     pub hosts: Vec<String>,
 }
 
 impl WebOpts {
-    /// 401 and 403 count once each; an ordinary 404 counts nothing unless listed.
-    pub const DEFAULT_STATUS: [(u16, u32); 2] = [(401, 1), (403, 1)];
-    /// A request for these scores the usual threshold at once: 20.
-    pub const DEFAULT_PATHS: [(&str, u32); 2] = [(".env", 20), (".git", 20)];
+    /// 401 and 403 count once each; 429 (rate-limited) counts twice; ordinary 404 is off unless listed.
+    pub const DEFAULT_STATUS: [(u16, u32); 3] = [(401, 1), (403, 1), (429, 2)];
+    /// High-signal probes that no public site exposes; leading `/` on `/.svn`, `/.hg`, `/.aws`
+    /// keeps legitimate asset names like `sdk.aws.js` from matching.
+    pub const DEFAULT_PATHS: [(&str, u32); 7] = [
+        ("../", 20),
+        (".ds_store", 20),
+        (".env", 20),
+        (".git", 20),
+        ("/.aws", 20),
+        ("/.hg", 20),
+        ("/.svn", 20),
+    ];
+    /// Pure vulnerability/directory/port scanners: zero-overlap with browsers, curl or webhooks.
+    pub const DEFAULT_UAS: [(&str, u32); 16] = [
+        ("acunetix", 20),
+        ("dirbuster", 20),
+        ("feroxbuster", 20),
+        ("ffuf", 20),
+        ("gobuster", 20),
+        ("masscan", 20),
+        ("nessus", 20),
+        ("nikto", 20),
+        ("nmap", 20),
+        ("nuclei", 20),
+        ("openvas", 20),
+        ("sqlmap", 20),
+        ("w3af", 20),
+        ("wfuzz", 20),
+        ("wpscan", 20),
+        ("zgrab", 20),
+    ];
 
-    /// The weight of a request: its status plus every sensitive path inside its URI, or
-    /// `None` for ordinary traffic.
-    pub fn weight(&self, status: Option<u16>, uri: &[u8]) -> Option<u32> {
-        let path = normalize_path(uri);
-        let weight = status
-            .and_then(|status| self.status_weight.get(&status).copied())
-            .unwrap_or(0)
-            .saturating_add(
-                self.path_weight
+    pub fn is_ignored_path(&self, path: &[u8]) -> bool {
+        self.ignore_paths.iter().any(|rule| {
+            let rule = rule.as_bytes();
+            if rule.starts_with(b".") {
+                path.ends_with(rule)
+            } else if rule.ends_with(b"/") {
+                path.starts_with(rule)
+            } else {
+                path == rule
+                    || (path.len() > rule.len()
+                        && path.starts_with(rule)
+                        && path[rule.len()] == b'/')
+            }
+        })
+    }
+
+    /// The weight of a request: malicious paths and scanner UAs always score (even on an ignored
+    /// static suffix); status weight applies unless the request is clean and hits `ignore_paths`.
+    pub fn weight(
+        &self,
+        method: Option<&str>,
+        status: Option<u16>,
+        uri: &[u8],
+        ua: Option<&str>,
+    ) -> Option<u32> {
+        if !self.methods.is_empty()
+            && !method.is_some_and(|m| {
+                self.methods
                     .iter()
-                    .filter(|(needle, _)| {
-                        path.windows(needle.len()).any(|w| w == needle.as_bytes())
-                    })
-                    .fold(0, |sum, (_, weight)| sum.saturating_add(*weight)),
-            );
-        (weight > 0).then_some(weight)
+                    .any(|allowed| allowed.eq_ignore_ascii_case(m))
+            })
+        {
+            return None;
+        }
+        let path = normalize_path(uri);
+        let path_score = self
+            .path_weight
+            .iter()
+            .filter(|(needle, _)| {
+                path.windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+            })
+            .fold(0u32, |sum, (_, weight)| sum.saturating_add(*weight));
+        let ua_score = if self.ua_weight.is_empty() {
+            0
+        } else {
+            let trimmed = ua.map(str::trim).unwrap_or("");
+            if trimmed.is_empty() || trimmed == "-" {
+                self.ua_weight
+                    .iter()
+                    .find(|(needle, _)| needle.is_empty())
+                    .map_or(0, |(_, weight)| *weight)
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                self.ua_weight
+                    .iter()
+                    .filter(|(needle, _)| !needle.is_empty() && lower.contains(needle.as_str()))
+                    .fold(0u32, |sum, (_, weight)| sum.saturating_add(*weight))
+            }
+        };
+        let status_score = if path_score == 0 && ua_score == 0 && self.is_ignored_path(&path) {
+            0
+        } else {
+            self.status_weight.weight_for(status)
+        };
+        let total = status_score
+            .saturating_add(path_score)
+            .saturating_add(ua_score);
+        (total > 0).then_some(total)
     }
 }
 
@@ -273,6 +533,7 @@ struct RawJail {
     mode: Option<String>,
     scope: Option<String>,
     ports: Option<Vec<u16>>,
+    udp_ports: Option<Vec<u16>>,
     window: Option<String>,
     threshold: Option<u32>,
     ban_time: Option<String>,
@@ -285,8 +546,25 @@ struct RawJail {
     address: Option<Address>,
     status_weight: Option<BTreeMap<String, u32>>,
     path_weight: Option<BTreeMap<String, u32>>,
+    ua_weight: Option<BTreeMap<String, u32>>,
+    ignore_paths: Option<Vec<String>>,
+    methods: Option<Vec<String>>,
     hosts: Option<Vec<String>>,
+    fields: Option<RawJsonFields>,
     rules: Option<Vec<RawRule>>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct RawJsonFields {
+    remote_ip: Option<String>,
+    client_ip: Option<String>,
+    status: Option<String>,
+    uri: Option<String>,
+    method: Option<String>,
+    host: Option<String>,
+    ua: Option<String>,
+    time: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -450,24 +728,54 @@ impl Jail {
             "nginx_access" => "nginx_access",
             "nginx_limit_req" => "nginx_limit_req",
             "caddy" => "caddy",
+            "json_access" => "json_access",
             "custom" => "custom",
-            other => return Err(format!("`preset`: unknown value {other:?}, expected sshd, nginx_access, nginx_limit_req, caddy or custom")),
+            other => return Err(format!("`preset`: unknown value {other:?}, expected sshd, nginx_access, nginx_limit_req, caddy, json_access or custom")),
         };
         for (field, present) in [
             ("address", raw.address.is_some()),
             ("status_weight", raw.status_weight.is_some()),
             ("path_weight", raw.path_weight.is_some()),
+            ("ua_weight", raw.ua_weight.is_some()),
+            ("ignore_paths", raw.ignore_paths.is_some()),
+            ("methods", raw.methods.is_some()),
             ("hosts", raw.hosts.is_some()),
+            ("fields", raw.fields.is_some()),
             ("rules", raw.rules.is_some()),
             ("sshd_scan", raw.sshd_scan.is_some()),
         ] {
             let applies = matches!(
                 (preset, field),
                 ("sshd", "sshd_scan")
-                    | ("nginx_access", "address" | "status_weight" | "path_weight")
+                    | (
+                        "nginx_access",
+                        "address"
+                            | "status_weight"
+                            | "path_weight"
+                            | "ua_weight"
+                            | "ignore_paths"
+                            | "methods"
+                    )
                     | (
                         "caddy",
-                        "address" | "status_weight" | "path_weight" | "hosts"
+                        "address"
+                            | "status_weight"
+                            | "path_weight"
+                            | "ua_weight"
+                            | "ignore_paths"
+                            | "methods"
+                            | "hosts"
+                    )
+                    | (
+                        "json_access",
+                        "address"
+                            | "status_weight"
+                            | "path_weight"
+                            | "ua_weight"
+                            | "ignore_paths"
+                            | "methods"
+                            | "hosts"
+                            | "fields"
                     )
                     | ("custom", "rules")
             );
@@ -482,12 +790,14 @@ impl Jail {
                 raw.sshd_scan.unwrap_or(false),
             ),
             "nginx_limit_req" => Matcher::nginx_limit_req(),
-            "nginx_access" | "caddy" => {
+            "nginx_access" | "caddy" | "json_access" => {
                 let opts = web_opts(raw)?;
-                let matcher = if preset == "caddy" {
-                    Matcher::caddy(opts.clone())
-                } else {
-                    Matcher::nginx_access(opts.clone())
+                let matcher = match preset {
+                    "caddy" => Matcher::caddy(opts.clone()),
+                    "json_access" => {
+                        Matcher::json_access(opts.clone(), json_fields(raw.fields.as_ref())?)
+                    }
+                    _ => Matcher::nginx_access(opts.clone()),
                 };
                 web = Some(opts);
                 matcher
@@ -511,15 +821,21 @@ impl Jail {
                 ))
             }
         };
-        let scope = match (raw.scope.as_deref(), raw.ports.as_ref()) {
-            (Some("all"), None) => Scope::All,
-            (None, Some(ports)) => Scope::ports(ports.clone())?,
-            (Some(other), None) => {
+        let scope = match (
+            raw.scope.as_deref(),
+            raw.ports.as_ref(),
+            raw.udp_ports.as_ref(),
+        ) {
+            (Some("all"), None, None) => Scope::All,
+            (None, Some(tcp), None) => Scope::ports(tcp.clone())?,
+            (None, None, Some(udp)) => Scope::udp_ports(udp.clone())?,
+            (None, Some(tcp), Some(udp)) => Scope::tcp_udp(tcp.clone(), udp.clone())?,
+            (Some(other), None, None) => {
                 return Err(format!(
                     "`scope`: unknown value {other:?}, expected \"all\""
                 ))
             }
-            _ => return Err("give exactly one of `scope = \"all\"` or `ports = [..]`".into()),
+            _ => return Err("give exactly one of `scope = \"all\"` or `ports`/`udp_ports`".into()),
         };
         let window_ms = duration(raw.window.as_deref(), "window")?;
         let ban_time_ms = duration(raw.ban_time.as_deref(), "ban_time")?;
@@ -590,42 +906,103 @@ fn duration(value: Option<&str>, field: &str) -> Result<Ms, String> {
 
 fn web_opts(raw: &RawJail) -> Result<WebOpts, String> {
     let status_weight = match &raw.status_weight {
-        None => WebOpts::DEFAULT_STATUS.iter().copied().collect(),
-        Some(entries) => entries
-            .iter()
-            .map(|(status, weight)| {
-                let status = status
-                    .trim()
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|status| (100..=599).contains(status));
-                match status {
-                    None => Err(format!(
-                        "`status_weight`: {status:?} is not an HTTP status code"
-                    )),
-                    Some(status) => Ok((status, checked_weight(*weight, "status_weight")?)),
-                }
-            })
-            .collect::<Result<BTreeMap<_, _>, String>>()?,
+        None => StatusWeights::default_web(),
+        Some(entries) => StatusWeights::parse(entries)?,
     };
-    let path_weight = match &raw.path_weight {
-        None => WebOpts::DEFAULT_PATHS
-            .iter()
-            .map(|(path, weight)| ((*path).to_string(), *weight))
-            .collect(),
-        Some(entries) => entries
-            .iter()
-            .map(|(path, weight)| {
-                let path = path.trim().to_ascii_lowercase();
-                match path.is_empty() || path.len() > 64 || path.chars().any(char::is_whitespace) {
-                    true => Err(format!(
-                        "`path_weight`: {path:?} is not a path fragment of 1-64 characters"
-                    )),
-                    false => Ok((path, checked_weight(*weight, "path_weight")?)),
-                }
-            })
-            .collect::<Result<Vec<_>, String>>()?,
-    };
+    let mut path_map: BTreeMap<String, u32> = WebOpts::DEFAULT_PATHS
+        .iter()
+        .map(|(path, weight)| ((*path).to_string(), *weight))
+        .collect();
+    if let Some(entries) = &raw.path_weight {
+        for (raw_path, weight) in entries {
+            let path = raw_path.trim().to_ascii_lowercase();
+            if path.is_empty() || path.len() > 64 || path.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "`path_weight`: {path:?} is not a path fragment of 1-64 characters"
+                ));
+            }
+            if *weight == 0 {
+                path_map.remove(&path);
+            } else {
+                path_map.insert(path, checked_weight(*weight, "path_weight")?);
+            }
+        }
+    }
+    let mut ua_map: BTreeMap<String, u32> = WebOpts::DEFAULT_UAS
+        .iter()
+        .map(|(ua, weight)| ((*ua).to_string(), *weight))
+        .collect();
+    if let Some(entries) = &raw.ua_weight {
+        for (raw_ua, weight) in entries {
+            let ua = raw_ua.trim().to_ascii_lowercase();
+            if ua == "-" {
+                return Err(
+                    "`ua_weight`: use \"\" (not \"-\") to score missing User-Agent values".into(),
+                );
+            }
+            if ua.len() > 64 || ua.chars().any(char::is_control) {
+                return Err(format!(
+                    "`ua_weight`: {raw_ua:?} is not a User-Agent fragment of up to 64 characters"
+                ));
+            }
+            if *weight == 0 {
+                ua_map.remove(&ua);
+            } else {
+                ua_map.insert(ua, checked_weight(*weight, "ua_weight")?);
+            }
+        }
+    }
+    let mut ignore_paths = raw
+        .ignore_paths
+        .as_ref()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|raw_path| {
+                    let path = raw_path.trim().to_ascii_lowercase();
+                    let valid = !path.is_empty()
+                        && path.len() <= 64
+                        && !path.chars().any(char::is_whitespace)
+                        && (path.starts_with('/') || (path.starts_with('.') && path.len() >= 2));
+                    if valid {
+                        Ok(path)
+                    } else {
+                        Err(format!(
+                            "`ignore_paths`: {raw_path:?} must be a `/prefix` or `.ext` of 1-64 characters"
+                        ))
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    ignore_paths.sort_unstable();
+    ignore_paths.dedup();
+    let mut methods = raw
+        .methods
+        .as_ref()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|raw_method| {
+                    let method = raw_method.trim().to_ascii_uppercase();
+                    if method.is_empty()
+                        || method.len() > 16
+                        || !method.bytes().all(|b| b.is_ascii_uppercase())
+                    {
+                        Err(format!(
+                            "`methods`: {raw_method:?} is not an HTTP method name"
+                        ))
+                    } else {
+                        Ok(method)
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    methods.sort_unstable();
+    methods.dedup();
     let hosts = raw
         .hosts
         .as_ref()
@@ -646,9 +1023,47 @@ fn web_opts(raw: &RawJail) -> Result<WebOpts, String> {
     Ok(WebOpts {
         address: raw.address.unwrap_or(Address::RemoteIp),
         status_weight,
-        path_weight,
+        path_weight: path_map.into_iter().collect(),
+        ua_weight: ua_map.into_iter().collect(),
+        ignore_paths,
+        methods,
         hosts,
     })
+}
+
+fn json_fields(raw: Option<&RawJsonFields>) -> Result<JsonFields, String> {
+    let mut fields = JsonFields::default();
+    let Some(raw) = raw else {
+        return Ok(fields);
+    };
+    let check = |name: &str, value: &Option<String>, target: &mut String| -> Result<(), String> {
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let value = value.trim();
+        let valid = !value.is_empty()
+            && value.len() <= 128
+            && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+            && !value.starts_with('.')
+            && !value.ends_with('.')
+            && !value.contains("..");
+        if !valid {
+            return Err(format!(
+                "`fields.{name}`: {value:?} is not a valid JSON field path"
+            ));
+        }
+        *target = value.to_string();
+        Ok(())
+    };
+    check("remote_ip", &raw.remote_ip, &mut fields.remote_ip)?;
+    check("client_ip", &raw.client_ip, &mut fields.client_ip)?;
+    check("status", &raw.status, &mut fields.status)?;
+    check("uri", &raw.uri, &mut fields.uri)?;
+    check("method", &raw.method, &mut fields.method)?;
+    check("host", &raw.host, &mut fields.host)?;
+    check("ua", &raw.ua, &mut fields.ua)?;
+    check("time", &raw.time, &mut fields.time)?;
+    Ok(fields)
 }
 
 fn custom_rules(raw: &RawJail) -> Result<Vec<CustomRule>, String> {
@@ -731,27 +1146,50 @@ pub fn report(cfg: &Config) -> String {
         if let Some(web) = &jail.web {
             let _ = writeln!(
                 out,
-                "  address={} weights: status [{}] path [{}]{}",
+                "  address={} weights: status [{}] path [{}] ua [{}]{}{}{}",
                 match web.address {
                     Address::RemoteIp => "remote_ip",
                     Address::ClientIp => "client_ip",
                 },
-                web.status_weight
-                    .iter()
-                    .map(|(status, weight)| format!("{status}={weight}"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                web.status_weight.format_entries(),
                 web.path_weight
                     .iter()
                     .map(|(path, weight)| format!("{path}={weight}"))
                     .collect::<Vec<_>>()
                     .join(" "),
+                web.ua_weight
+                    .iter()
+                    .map(|(ua, weight)| {
+                        if ua.is_empty() {
+                            format!("<empty>={weight}")
+                        } else {
+                            format!("{ua}={weight}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                if web.ignore_paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ignore_paths [{}]", web.ignore_paths.join(" "))
+                },
+                if web.methods.is_empty() {
+                    String::new()
+                } else {
+                    format!(" methods [{}]", web.methods.join(" "))
+                },
                 if web.hosts.is_empty() {
                     String::new()
                 } else {
                     format!(" hosts [{}]", web.hosts.join(" "))
                 }
             );
+            if web.status_weight.is_wildcard() && web.ignore_paths.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  notice: status_weight uses wildcard \"*\" without ignore_paths: browsers loading many static assets at once may trip this jail. Consider ignore_paths and test in report_only first."
+                );
+            }
         }
         for rule in jail.rules.iter().flatten() {
             let _ = writeln!(out, "  rule weight={} {}", rule.weight, rule.pattern);
@@ -814,11 +1252,29 @@ mod tests {
         let all = Scope::All;
         assert_eq!(all.id(), "all");
         assert_eq!(all.set_names(), ("s4_all".into(), "s6_all".into()));
+        assert_eq!(Scope::from_set_name("s4_all"), Some(Scope::All));
         let tcp = Scope::ports(vec![443, 80]).unwrap();
         assert_eq!(tcp.id(), "tcp:80,443");
         assert_eq!(tcp.set_names(), ("s4_80_443".into(), "s6_80_443".into()));
-        assert_eq!(Scope::from_id("tcp:80,443"), Some(tcp));
+        assert_eq!(Scope::from_id("tcp:80,443"), Some(tcp.clone()));
+        assert_eq!(Scope::from_set_name("s4_80_443"), Some(tcp));
         assert_eq!(Scope::from_id("tcp:443,80"), None);
+        let udp = Scope::udp_ports(vec![443]).unwrap();
+        assert_eq!(udp.id(), "udp:443");
+        assert_eq!(udp.set_names(), ("s4_u443".into(), "s6_u443".into()));
+        assert_eq!(Scope::from_id("udp:443"), Some(udp.clone()));
+        assert_eq!(Scope::from_set_name("s6_u443"), Some(udp));
+        let both = Scope::tcp_udp(vec![443, 80], vec![8443, 443]).unwrap();
+        assert_eq!(both.id(), "tcp:80,443;udp:443,8443");
+        assert_eq!(
+            both.set_names(),
+            ("s4_80_443_u443_8443".into(), "s6_80_443_u443_8443".into())
+        );
+        assert_eq!(
+            Scope::from_id("tcp:80,443;udp:443,8443"),
+            Some(both.clone())
+        );
+        assert_eq!(Scope::from_set_name("s4_80_443_u443_8443"), Some(both));
         for bad in [
             "",
             "all ",
@@ -826,13 +1282,18 @@ mod tests {
             "tcp:0",
             "tcp:80,80",
             "tcp:65536",
-            "udp:53",
+            "udp:",
+            "udp:0",
+            "udp:443;tcp:80",
+            "sctp:53",
         ] {
             assert_eq!(Scope::from_id(bad), None, "{bad:?}");
         }
         assert!(Scope::ports(vec![]).is_err());
         assert!(Scope::ports(vec![0]).is_err());
+        assert!(Scope::udp_ports(vec![0]).is_err());
         assert!(Scope::ports((1..=17).collect()).is_err());
+        assert!(Scope::tcp_udp((1..=10).collect(), (1..=7).collect()).is_err());
     }
 
     #[test]
@@ -943,10 +1404,66 @@ mod tests {
             .contains("`hosts` does not apply"));
         let caddy = web.replace("nginx_access", "caddy").replace(
             "ports = [80, 443]",
-            "ports = [80, 443]\nhosts = [\"Example.COM\"]\naddress = \"client_ip\"\n",
+            "ports = [80, 443]\nudp_ports = [443]\nhosts = [\"Example.COM\"]\naddress = \"client_ip\"\n",
         );
         let caddy = jail(&caddy, "web").unwrap();
-        assert_eq!(caddy.web.unwrap().hosts, ["example.com"]);
+        assert_eq!(
+            caddy.scope,
+            Scope::tcp_udp(vec![80, 443], vec![443]).unwrap()
+        );
+        let opts = caddy.web.unwrap();
+        assert_eq!(opts.hosts, ["example.com"]);
+        assert_eq!(opts.status_weight.weight_for(Some(429)), 2);
+        assert!(opts.path_weight.iter().any(|(p, _)| p == ".env"));
+        assert_eq!(opts.ua_weight.len(), 16);
+
+        // path_weight and ua_weight merge with defaults and allow `= 0` to disable defaults.
+        let merged = format!(
+            "{web}status_weight = {{ \"*\" = 1, \"4xx\" = 2, \"404\" = 4 }}\npath_weight = {{ \".env\" = 0, \"wp-login.php\" = 15 }}\nua_weight = {{ \"nmap\" = 0, \"\" = 5, \"custom-bot\" = 10 }}\nignore_paths = [\"/Assets/\", \".JS\", \"/favicon.ico\"]\nmethods = [\"post\", \"GET\"]\n"
+        );
+        let opts = jail(&merged, "web").unwrap().web.unwrap();
+        assert_eq!(opts.status_weight.weight_for(Some(200)), 1);
+        assert_eq!(opts.status_weight.weight_for(Some(403)), 2);
+        assert_eq!(opts.status_weight.weight_for(Some(404)), 4);
+        assert!(!opts.path_weight.iter().any(|(p, _)| p == ".env"));
+        assert!(opts.path_weight.iter().any(|(p, _)| p == ".git"));
+        assert!(opts
+            .path_weight
+            .iter()
+            .any(|(p, w)| p == "wp-login.php" && *w == 15));
+        assert!(!opts.ua_weight.iter().any(|(u, _)| u == "nmap"));
+        assert!(opts.ua_weight.iter().any(|(u, _)| u == "sqlmap"));
+        assert!(opts.ua_weight.iter().any(|(u, w)| u.is_empty() && *w == 5));
+        assert!(opts
+            .ua_weight
+            .iter()
+            .any(|(u, w)| u == "custom-bot" && *w == 10));
+        assert_eq!(opts.ignore_paths, [".js", "/assets/", "/favicon.ico"]);
+        assert_eq!(opts.methods, ["GET", "POST"]);
+
+        assert!(
+            Config::parse(&format!("{web}ua_weight = {{ \"-\" = 1 }}\n"))
+                .unwrap_err()
+                .contains("use \"\"")
+        );
+        assert!(
+            Config::parse(&format!("{web}ignore_paths = [\"assets\"]\n"))
+                .unwrap_err()
+                .contains("`ignore_paths`")
+        );
+        assert!(Config::parse(&format!("{web}methods = [\"GET 1\"]\n"))
+            .unwrap_err()
+            .contains("`methods`"));
+        assert!(
+            Config::parse(&format!("{web}fields = {{ remote_ip = \"ip\" }}\n"))
+                .unwrap_err()
+                .contains("`fields` does not apply")
+        );
+        let json_cfg = "[jail.j]\npreset = \"json_access\"\nlog = \"/var/log/nginx/access.json\"\nwindow = \"1m\"\nthreshold = 10\nban_time = \"10m\"\nports = [80, 443]\nudp_ports = [443]\nhosts = [\"api.example.com\"]\n[jail.j.fields]\nremote_ip = \"ClientHost\"\nstatus = \"DownstreamStatus\"\n";
+        let j = jail(json_cfg, "j").unwrap();
+        assert_eq!(j.preset, "json_access");
+        assert_eq!(j.mode, Mode::ReportOnly);
+        assert_eq!(j.web.unwrap().hosts, ["api.example.com"]);
     }
 
     #[test]

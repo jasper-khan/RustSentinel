@@ -7,8 +7,9 @@ use std::sync::LazyLock;
 
 use regex::bytes::{Regex, RegexBuilder};
 use serde::Deserialize;
+use serde_json::Value;
 
-use crate::config::{Address, CustomRule, WebOpts};
+use crate::config::{Address, CustomRule, JsonFields, WebOpts};
 use crate::state::{civil_from_days, days_from_civil, now_ms, Ms, DAY, SECOND};
 
 /// A bannable identity: one IPv4 address, or the IPv6 prefix an address lives in.
@@ -138,30 +139,55 @@ impl Cidr {
     }
 }
 
-/// Lower-cases the path before `?` and undoes percent-encoding once, so `/%2eenv` and
-/// `/.GIT/HEAD` count like plain text.
+/// Strips the query, percent-decodes up to 3 rounds, lower-cases ASCII, turns `\` into `/`
+/// and collapses repeated slashes, so `/%252eenv`, `///.GIT/HEAD` and `/..%5cetc` match plain text.
 pub fn normalize_path(uri: &[u8]) -> Vec<u8> {
-    let path = uri
+    let raw = uri
         .iter()
         .position(|&b| b == b'?')
         .map_or(uri, |i| &uri[..i]);
-    let mut out = Vec::with_capacity(path.len());
-    let mut i = 0;
-    while i < path.len() {
-        let hex = path
-            .get(i + 1..i + 3)
-            .and_then(|pair| std::str::from_utf8(pair).ok())
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-        match path[i] == b'%' && hex.is_some() {
-            true => {
-                out.push(hex.unwrap_or_default().to_ascii_lowercase());
-                i += 3;
+    let decoded: Vec<u8>;
+    let bytes = if raw.contains(&b'%') {
+        let mut cur = raw.to_vec();
+        for _ in 0..3 {
+            let mut next = Vec::with_capacity(cur.len());
+            let mut changed = false;
+            let mut i = 0;
+            while i < cur.len() {
+                let hex = cur
+                    .get(i + 1..i + 3)
+                    .and_then(|pair| std::str::from_utf8(pair).ok())
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+                if cur[i] == b'%' && hex.is_some() {
+                    next.push(hex.unwrap_or_default());
+                    i += 3;
+                    changed = true;
+                } else {
+                    next.push(cur[i]);
+                    i += 1;
+                }
             }
-            false => {
-                out.push(path[i].to_ascii_lowercase());
-                i += 1;
+            cur = next;
+            if !changed {
+                break;
             }
         }
+        decoded = cur;
+        decoded.as_slice()
+    } else {
+        raw
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        let b = if byte == b'\\' {
+            b'/'
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        if b == b'/' && out.last() == Some(&b'/') {
+            continue;
+        }
+        out.push(b);
     }
     out
 }
@@ -236,7 +262,7 @@ static LIMIT_REQ: LazyLock<Regex> =
 // combined (+ an optional trailing "$http_x_forwarded_for"), with `"` and `\` escaped by nginx.
 static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r#"(?-u)^(?P<ip>\S+) \S+ [^"]*\[[^\]]*\] "(?P<req>[^"]*)" (?P<status>[0-9]{3}) \S+(?: "[^"]*"){2}(?: "(?P<xff>[^"]*)")?[ \t]*$"#,
+        r#"(?-u)^(?P<ip>\S+) \S+ [^"]*\[[^\]]*\] "(?P<req>[^"]*)" (?P<status>[0-9]{3}) \S+ "[^"]*" "(?P<ua>[^"]*)"(?: "(?P<xff>[^"]*)")?[ \t]*$"#,
     )
 });
 static ACCESS_TIME: LazyLock<Regex> = LazyLock::new(|| {
@@ -278,6 +304,7 @@ enum Kind {
     NginxAccess(WebOpts),
     NginxLimitReq,
     Caddy(WebOpts),
+    JsonAccess(WebOpts, JsonFields),
     Custom(Vec<(Regex, u32)>),
 }
 
@@ -315,6 +342,12 @@ impl Matcher {
         }
     }
 
+    pub fn json_access(web: WebOpts, fields: JsonFields) -> Matcher {
+        Matcher {
+            kind: Kind::JsonAccess(web, fields),
+        }
+    }
+
     pub fn custom(rules: &[CustomRule]) -> Result<Matcher, String> {
         let compiled = rules
             .iter()
@@ -340,6 +373,7 @@ impl Matcher {
                 .and_then(|caps| captured_ip(&caps, "ip"))
                 .map_or(Scan::Miss, |ip| Scan::Hit(Hit { ip, weight: 1 })),
             Kind::Caddy(web) => caddy(web, line),
+            Kind::JsonAccess(web, fields) => json_access(web, fields, line),
             Kind::Custom(rules) => rules
                 .iter()
                 .find_map(|(regex, weight)| {
@@ -364,6 +398,7 @@ impl Matcher {
             Kind::NginxAccess(_) => access_time(line),
             Kind::NginxLimitReq => error_time(line),
             Kind::Caddy(_) => caddy_time(line),
+            Kind::JsonAccess(_, fields) => json_time(fields, line),
             Kind::Custom(_) => journal_time(line)
                 .or_else(|| caddy_time(line))
                 .or_else(|| access_time(line))
@@ -421,16 +456,18 @@ fn access(web: &WebOpts, line: &[u8]) -> Scan {
         return Scan::Malformed;
     };
     match web.weight(
+        method,
         field("status").and_then(|s| s.parse().ok()),
         uri.unwrap_or_default().as_bytes(),
+        field("ua"),
     ) {
         Some(weight) => Scan::Hit(Hit { ip, weight }),
         None => Scan::Miss,
     }
 }
 
-/// The few Caddy JSON fields a jail reads. Serde skips every other field (headers, timing,
-/// TLS details) without building a document tree for them.
+/// The few Caddy JSON fields a jail reads. Serde skips every other field (timing,
+/// TLS details, other headers) without building a document tree for them.
 #[derive(Deserialize)]
 struct CaddyLine {
     status: Option<u64>,
@@ -438,11 +475,19 @@ struct CaddyLine {
 }
 
 #[derive(Deserialize)]
+struct CaddyHeaders {
+    #[serde(rename = "User-Agent", alias = "user-agent")]
+    user_agent: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
 struct CaddyRequest {
     remote_ip: Option<String>,
     client_ip: Option<String>,
+    method: Option<String>,
     uri: Option<String>,
     host: Option<String>,
+    headers: Option<CaddyHeaders>,
 }
 
 #[derive(Deserialize)]
@@ -481,13 +526,90 @@ fn caddy(web: &WebOpts, line: &[u8]) -> Scan {
         return Scan::Malformed;
     };
     let status = entry.status.and_then(|s| u16::try_from(s).ok());
+    let ua = request
+        .headers
+        .as_ref()
+        .and_then(|headers| headers.user_agent.as_deref())
+        .and_then(|values| values.first())
+        .map(String::as_str);
     match request
         .uri
         .as_deref()
-        .and_then(|uri| web.weight(status, uri.as_bytes()))
+        .and_then(|uri| web.weight(request.method.as_deref(), status, uri.as_bytes(), ua))
     {
         Some(weight) => Scan::Hit(Hit { ip, weight }),
         None => Scan::Miss,
+    }
+}
+
+fn json_lookup<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    root.get(path).or_else(|| {
+        path.split('.')
+            .try_fold(root, |cur, segment| cur.get(segment))
+    })
+}
+
+fn json_access(web: &WebOpts, fields: &JsonFields, line: &[u8]) -> Scan {
+    let root = match serde_json::from_slice::<Value>(line) {
+        Ok(val) if val.is_object() => val,
+        _ => return Scan::Malformed,
+    };
+    if !web.hosts.is_empty() {
+        match json_lookup(&root, &fields.host).and_then(Value::as_str) {
+            Some(host)
+                if web
+                    .hosts
+                    .iter()
+                    .any(|allowed| allowed.as_str() == host.to_ascii_lowercase()) => {}
+            _ => return Scan::Miss,
+        }
+    }
+    let source = match web.address {
+        Address::RemoteIp => json_lookup(&root, &fields.remote_ip).and_then(Value::as_str),
+        Address::ClientIp => json_lookup(&root, &fields.client_ip)
+            .and_then(Value::as_str)
+            .map(|list| list.split(',').next().unwrap_or_default().trim()),
+    };
+    let Some(ip) = source.and_then(|text| IpAddr::from_str(text.trim()).ok()) else {
+        return Scan::Malformed;
+    };
+    let Some(uri) = json_lookup(&root, &fields.uri).and_then(Value::as_str) else {
+        return Scan::Malformed;
+    };
+    let status = json_lookup(&root, &fields.status).and_then(|val| match val {
+        Value::Number(n) => n.as_u64().and_then(|s| u16::try_from(s).ok()),
+        Value::String(s) => s.trim().parse::<u16>().ok(),
+        _ => None,
+    });
+    let method = json_lookup(&root, &fields.method).and_then(Value::as_str);
+    let ua = json_lookup(&root, &fields.ua).and_then(|val| match val {
+        Value::String(s) => Some(s.as_str()),
+        Value::Array(items) => items.first().and_then(Value::as_str),
+        _ => None,
+    });
+    match web.weight(method, status, uri.as_bytes(), ua) {
+        Some(weight) => Scan::Hit(Hit { ip, weight }),
+        None => Scan::Miss,
+    }
+}
+
+fn json_time(fields: &JsonFields, line: &[u8]) -> Option<Ms> {
+    let root: Value = serde_json::from_slice(line).ok()?;
+    let val = json_lookup(&root, &fields.time)?;
+    let from_epoch = |seconds: f64| {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return None;
+        }
+        Some(if seconds >= 1e12 {
+            seconds as Ms
+        } else {
+            (seconds * 1000.0) as Ms
+        })
+    };
+    match val {
+        Value::Number(n) => from_epoch(n.as_f64()?),
+        Value::String(s) => iso_time(s.as_bytes()).or_else(|| from_epoch(s.trim().parse().ok()?)),
+        _ => None,
     }
 }
 
@@ -653,8 +775,11 @@ mod tests {
     fn web(address: Address, status: &[(u16, u32)], paths: &[(&str, u32)]) -> WebOpts {
         WebOpts {
             address,
-            status_weight: status.iter().copied().collect(),
+            status_weight: crate::config::StatusWeights::from_exact(status),
             path_weight: paths.iter().map(|(p, w)| (p.to_string(), *w)).collect(),
+            ua_weight: Vec::new(),
+            ignore_paths: Vec::new(),
+            methods: Vec::new(),
             hosts: Vec::new(),
         }
     }
@@ -1024,7 +1149,8 @@ mod tests {
         );
         opts.address = Address::RemoteIp;
         opts.hosts = vec!["shop.example.com".to_string()];
-        let m = Matcher::caddy(opts);
+        opts.ua_weight = vec![("nikto".into(), 20)];
+        let m = Matcher::caddy(opts.clone());
         assert_eq!(
             m.scan(&line(
                 "203.0.113.5",
@@ -1038,6 +1164,161 @@ mod tests {
         assert_eq!(
             hit(m.scan(&line("203.0.113.5", None, "/.env", 200, "Shop.Example.com"))),
             Some((ip("203.0.113.5").unwrap(), 20))
+        );
+        let scanner = br#"{"ts":1764883200.5,"request":{"remote_ip":"203.0.113.5","method":"POST","host":"shop.example.com","uri":"/","headers":{"User-Agent":["Nikto/2.5"]}},"status":200}"#;
+        assert_eq!(hit(m.scan(scanner)), Some((ip("203.0.113.5").unwrap(), 20)));
+        opts.methods = vec!["GET".into()];
+        assert_eq!(Matcher::caddy(opts).scan(scanner), Scan::Miss);
+    }
+
+    #[test]
+    fn web_scoring_normalizes_paths_scores_ua_respects_ignore_paths_and_methods() {
+        let mut opts = WebOpts {
+            address: Address::RemoteIp,
+            status_weight: crate::config::StatusWeights {
+                exact: [(404, 3)].into(),
+                class: [(4, 2)].into(),
+                any: Some(1),
+            },
+            path_weight: WebOpts::DEFAULT_PATHS
+                .iter()
+                .map(|(p, w)| ((*p).to_string(), *w))
+                .collect(),
+            ua_weight: vec![("sqlmap".into(), 20), ("".into(), 5)],
+            ignore_paths: vec![".js".into(), "/assets/".into(), "/favicon.ico".into()],
+            methods: Vec::new(),
+            hosts: Vec::new(),
+        };
+        let m = Matcher::nginx_access(opts.clone());
+        let line = |method: &str, uri: &str, status: u16, ua: &str| {
+            format!(
+                "203.0.113.5 - - [05/Dec/2026:00:00:01 +0000] \"{method} {uri} HTTP/1.1\" {status} 12 \"-\" \"{ua}\""
+            )
+            .into_bytes()
+        };
+        // Multi-round decoding, backslash normalization and repeated slash collapsing.
+        assert_eq!(
+            hit(m.scan(&line("GET", "/%252eenv", 404, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 23))
+        );
+        assert_eq!(
+            hit(m.scan(&line("GET", "///..%5cetc/passwd", 404, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 23))
+        );
+        assert_eq!(
+            hit(m.scan(&line("GET", "///.AWS/credentials", 403, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 22))
+        );
+        // Legitimate asset containing `.aws` in filename does not trigger `/.aws`.
+        assert_eq!(
+            m.scan(&line("GET", "/assets/sdk.aws.js", 200, "Mozilla/5.0")),
+            Scan::Miss
+        );
+        // Ignored static paths skip status weight (`*` = 1), even when 404 on favicon.
+        assert_eq!(
+            m.scan(&line("GET", "/favicon.ico", 404, "Mozilla/5.0")),
+            Scan::Miss
+        );
+        assert_eq!(
+            m.scan(&line("GET", "/bundle.js", 200, "Mozilla/5.0")),
+            Scan::Miss
+        );
+        // But `/favicon.ico.php` is NOT ignored by `/favicon.ico`.
+        assert_eq!(
+            hit(m.scan(&line("GET", "/favicon.ico.php", 404, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 3))
+        );
+        // Malicious path or scanner UA is never bypassed by an ignored static suffix/prefix.
+        assert_eq!(
+            hit(m.scan(&line("GET", "/.env/app.js", 404, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 23))
+        );
+        assert_eq!(
+            hit(m.scan(&line("GET", "/assets/app.js", 200, "sqlmap/1.8"))),
+            Some((ip("203.0.113.5").unwrap(), 21))
+        );
+        // Missing / `-` UA scores when `""` is configured.
+        assert_eq!(
+            hit(m.scan(&line("GET", "/page", 200, "-"))),
+            Some((ip("203.0.113.5").unwrap(), 6))
+        );
+        // Status precedence: exact (404=3) > class (4xx=2) > wildcard (*=1).
+        assert_eq!(
+            hit(m.scan(&line("GET", "/page", 200, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            hit(m.scan(&line("GET", "/page", 401, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 2))
+        );
+        assert_eq!(
+            hit(m.scan(&line("GET", "/page", 404, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 3))
+        );
+        // Method filtering ignores non-listed methods.
+        opts.methods = vec!["POST".into()];
+        let post_only = Matcher::nginx_access(opts);
+        assert_eq!(
+            post_only.scan(&line("GET", "/.env", 404, "sqlmap/1.8")),
+            Scan::Miss
+        );
+        assert_eq!(
+            hit(post_only.scan(&line("POST", "/login", 401, "Mozilla/5.0"))),
+            Some((ip("203.0.113.5").unwrap(), 2))
+        );
+    }
+
+    #[test]
+    fn json_access_reads_nginx_defaults_custom_fields_hosts_and_times() {
+        const T0: Ms = 1_796_428_800_000;
+        let opts = WebOpts {
+            address: Address::RemoteIp,
+            status_weight: crate::config::StatusWeights::default_web(),
+            path_weight: vec![(".env".into(), 20)],
+            ua_weight: vec![("nuclei".into(), 20)],
+            ignore_paths: vec![".css".into()],
+            methods: Vec::new(),
+            hosts: vec!["app.example.com".into()],
+        };
+        let nginx_json = Matcher::json_access(opts.clone(), JsonFields::default());
+        let ok = br#"{"time_iso8601":"2026-12-05T00:00:01.250+00:00","remote_addr":"203.0.113.5","http_x_forwarded_for":"198.51.100.7, 10.0.0.1","host":"App.Example.com","request_method":"GET","request_uri":"/api","status":429,"http_user_agent":"Mozilla/5.0"}"#;
+        assert_eq!(
+            hit(nginx_json.scan(ok)),
+            Some((ip("203.0.113.5").unwrap(), 2))
+        );
+        assert_eq!(nginx_json.sample_time(ok), Some(T0 + 1_250));
+        // Status as string works too, and scanner UA hits even on 200.
+        let str_status = br#"{"time_iso8601":"1796428802.500","remote_addr":"203.0.113.5","host":"app.example.com","request_method":"GET","request_uri":"/style.css","status":"200","http_user_agent":"Nuclei - Open-source project"}"#;
+        assert_eq!(
+            hit(nginx_json.scan(str_status)),
+            Some((ip("203.0.113.5").unwrap(), 20))
+        );
+        assert_eq!(nginx_json.sample_time(str_status), Some(T0 + 2_500));
+        // Other host is ignored (Miss, not Malformed).
+        let other_host = br#"{"remote_addr":"203.0.113.5","host":"other.example.com","request_uri":"/.env","status":404}"#;
+        assert_eq!(nginx_json.scan(other_host), Scan::Miss);
+        // Malformed non-JSON or missing IP/URI.
+        assert_eq!(nginx_json.scan(b"not json"), Scan::Malformed);
+        assert_eq!(
+            nginx_json.scan(br#"{"remote_addr":"203.0.113.5","host":"app.example.com"}"#),
+            Scan::Malformed
+        );
+        // Custom field mapping (Traefik / nested path) + client_ip from XFF.
+        let mut custom_opts = opts;
+        custom_opts.address = Address::ClientIp;
+        custom_opts.hosts.clear();
+        let fields = JsonFields {
+            client_ip: "req.xff".into(),
+            status: "DownstreamStatus".into(),
+            uri: "req.path".into(),
+            ua: "headers.User-Agent".into(),
+            ..JsonFields::default()
+        };
+        let custom = Matcher::json_access(custom_opts, fields);
+        let nested = br#"{"req":{"xff":"198.51.100.9, 10.0.0.1","path":"/login"},"DownstreamStatus":401,"headers":{"User-Agent":["curl/8"]}}"#;
+        assert_eq!(
+            hit(custom.scan(nested)),
+            Some((ip("198.51.100.9").unwrap(), 1))
         );
     }
 
