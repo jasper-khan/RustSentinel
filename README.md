@@ -75,7 +75,7 @@ should be inspected first.
 A release tarball contains the binary, the unit, the example configuration and the docs:
 
 ```
-rustsentinel-<version>-x86_64-unknown-linux-gnu/
+rustsentinel-<version>-x86_64-unknown-linux-musl/
   rustsentinel
   rustsentinel.service
   example.toml
@@ -83,12 +83,12 @@ rustsentinel-<version>-x86_64-unknown-linux-gnu/
   CHANGELOG.md
 ```
 
-Verify it first:
+Verify it first (the release binary is statically linked with musl and has no glibc dependency):
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf rustsentinel-<version>-x86_64-unknown-linux-gnu.tar.gz
-cd rustsentinel-<version>-x86_64-unknown-linux-gnu
+tar xzf rustsentinel-<version>-x86_64-unknown-linux-musl.tar.gz
+cd rustsentinel-<version>-x86_64-unknown-linux-musl
 ./rustsentinel --version
 ```
 
@@ -178,10 +178,12 @@ Each `[jail.<name>]`:
 The presets read:
 
 - `sshd`: `sshd`, `sshd-session` and `sshd-auth` lines of `Failed ... from ADDR` (journald
-  or a syslog-format file). With a journal source the trusted `_SYSTEMD_UNIT` field selects
-  the unit. On hosts with password auth disabled, `sshd_scan = true` additionally counts
-  `Invalid user ...`, `Connection closed by ... [preauth]` and `maximum authentication
-  attempts exceeded ...`; it can add one hit per connection.
+  or a syslog-format file). With a journal source the trusted `_SYSTEMD_UNIT` field matches
+  the unit name exactly (`ssh.service` on Debian, `sshd.service` on RHEL); on socket-activated
+  systems where sessions run as `ssh@....service`, follow `/var/log/auth.log` instead. On
+  hosts with password auth disabled, `sshd_scan = true` additionally counts `Invalid user ...`,
+  `Connection closed by ... [preauth]` and `maximum authentication attempts exceeded ...`; it
+  can add one hit per connection.
 - `nginx_access`: the combined format plus a trailing `"$http_x_forwarded_for"`; 401/403
   score one, `.env` and `.git` in the path score 20, ordinary 404 scores nothing.
 - `nginx_limit_req`: `limiting requests ... client: ADDR` lines from the error log.
@@ -378,9 +380,9 @@ upgrade therefore never touches `/etc/rustsentinel/config.toml` or `/var/lib/rus
 systemctl stop rustsentinel
 cp /etc/rustsentinel/config.toml /var/lib/rustsentinel/config.toml.bak
 cp /var/lib/rustsentinel/state.json /var/lib/rustsentinel/state.json.bak
-tar xzf rustsentinel-<new-version>-x86_64-unknown-linux-gnu.tar.gz
-install -m 0755 rustsentinel-<new-version>-x86_64-unknown-linux-gnu/rustsentinel /usr/local/sbin/rustsentinel
-install -m 0644 rustsentinel-<new-version>-x86_64-unknown-linux-gnu/rustsentinel.service /etc/systemd/system/rustsentinel.service
+tar xzf rustsentinel-<new-version>-x86_64-unknown-linux-musl.tar.gz
+install -m 0755 rustsentinel-<new-version>-x86_64-unknown-linux-musl/rustsentinel /usr/local/sbin/rustsentinel
+install -m 0644 rustsentinel-<new-version>-x86_64-unknown-linux-musl/rustsentinel.service /etc/systemd/system/rustsentinel.service
 systemctl daemon-reload
 rustsentinel check -c /etc/rustsentinel/config.toml
 systemctl start rustsentinel
@@ -395,11 +397,14 @@ Rollback is the same sequence with the previous tarball.
 
 ## Troubleshooting
 
-**The daemon starts but no journal bans.** The service user cannot read the test unit's
-journal. Check `journalctl -u sshd -n 1` as the service user, and give it
-`SupplementaryGroups=systemd-journal` (the shipped unit does). The audit log then shows
-`event=source` problems; a journal source that keeps dying is retried with a 1s→30s
-back-off.
+**The daemon starts but no journal bans.** Run `rustsentinel status` and check the per-source
+`lines=… hits=… malformed=…` counters (and `state=write_failed` if the disk is full). `lines=0`
+points to an unread or mismatched unit: check `journalctl -u sshd -n 1` as the service user,
+confirm `SupplementaryGroups=systemd-journal` (the shipped unit sets it), and on
+socket-activated SSH (`ssh@....service`) switch to `log = "/var/log/auth.log"`. Rising
+`malformed` means the log format does not match the preset. The audit log also records
+`event=source` / `event=format_mismatch` / `event=state_write_failed` problems; a journal
+source that keeps dying is retried with a 1s→30s back-off.
 
 **`rustsentinel status` says the socket cannot be reached.** The daemon is down or still
 starting, or the caller is neither root nor in the service group. The socket is

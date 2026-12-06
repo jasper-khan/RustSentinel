@@ -21,8 +21,10 @@ max_bans = 10000
 [jail.sshd]
 enabled = true
 preset = "sshd"
-# The journal unit whose Failed password lines count. Use the unit that ends the session:
-# ssh.service on Debian, sshd.service on RHEL, ssh@.service on socket-activated systems.
+# The journal unit whose Failed lines count, matched strictly on `_SYSTEMD_UNIT`:
+# ssh.service on Debian, sshd.service on RHEL. On socket-activated systems each session
+# runs under a per-connection `ssh@....service` unit, so follow `/var/log/auth.log` below
+# instead of `journal`.
 journal = "ssh.service"
 mode = "enforce"
 scope = "all"

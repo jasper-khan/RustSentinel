@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-TARGET=$(rustc -vV | sed -n 's/^host: //p')
+TARGET="${TARGET:-x86_64-unknown-linux-musl}"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 NAME="rustsentinel-$VERSION-$TARGET"
 DIST="$ROOT/dist"
@@ -18,14 +18,14 @@ TARBALL="$DIST/$NAME.tar.gz"
 
 echo "== check and build $NAME =="
 cargo fmt --check
-cargo test --quiet --locked
+cargo test --quiet --locked --target "$TARGET"
 cargo clippy --quiet --locked --all-targets -- -D warnings
-cargo build --quiet --locked --release
+cargo build --quiet --locked --release --target "$TARGET"
 
 echo "== stage the package =="
 STAGE="$DIST/$NAME"
 mkdir -p "$STAGE"
-install -m 0755 target/release/rustsentinel "$STAGE/rustsentinel"
+install -m 0755 "target/$TARGET/release/rustsentinel" "$STAGE/rustsentinel"
 install -m 0644 deploy/rustsentinel.service "$STAGE/rustsentinel.service"
 install -m 0644 configs/example.toml "$STAGE/example.toml"
 install -m 0644 README.md "$STAGE/README.md"

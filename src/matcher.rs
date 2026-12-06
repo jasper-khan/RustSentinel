@@ -185,20 +185,18 @@ pub enum Scan {
 }
 
 /// What OpenSSH appends after the failure's `ssh2` (auth.c, `format_method_key`): the key
-/// type and fingerprint, a certificate also `ID <id> (serial <n>) CA <type> <fp>`, the
-/// `, signature count = <n>` authenticator record, and hostbased's `, client user "..",
-/// client host ".."`. Only these shapes count. A GSSAPI display name is free text, so such
-/// a line is left unmatched rather than letting it forge a trailing `from <ip> port <n>
-/// ssh2`. The user part is greedy and the tail is anchored, so the address is the line's
-/// last real suffix.
+/// type and fingerprint, a certificate also `ID <id> (serial <n>) CA <type> <fp>`, and the
+/// `, signature count = <n>` authenticator record. Only these shapes count. Free-text method
+/// info (GSSAPI display name, hostbased's `client user`/`client host`) is left unmatched
+/// rather than letting it forge a trailing `from <ip> port <n> ssh2`. The user part is
+/// greedy and the tail is anchored, so the address is the line's last real suffix.
 ///
-/// shortcut: free-text method info (GSSAPI) and hostbased certificates with a quoted ID are
-/// not scored, extend this pattern when those hosts need to count.
+/// shortcut: free-text method info (GSSAPI, hostbased `client user`/`client host`) and
+/// certificates with a quoted ID are not scored, extend this pattern when those hosts need to count.
 const SSHD_FAILURE_TAIL: &str = concat!(
     r#"ssh2(?:: [A-Za-z0-9][A-Za-z0-9@._+-]* [A-Za-z0-9+/=:._-]+"#,
     r#"(?: ID [^ \t]+ \(serial [0-9]+\) CA [A-Za-z0-9][A-Za-z0-9@._+-]* [A-Za-z0-9+/=:._-]+)?"#,
-    r#"(?:, signature count = [0-9]+)?"#,
-    r#"(?:, client user "[^"\n]*", client host "[^"\n]*")?)?[ \t]*$"#,
+    r#"(?:, signature count = [0-9]+)?)?[ \t]*$"#,
 );
 
 /// A syslog file: time, host, then sshd's own tag, which OpenSSH 9.8+ gives to the split
@@ -243,7 +241,7 @@ static ACCESS: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ACCESS_TIME: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r"(?-u)\[([0-9]{2})/([A-Za-z]{3})/([0-9]{4}):([0-9]{2}):([0-9]{2}):([0-9]{2}) ([+-])([0-9]{2})([0-9]{2})\]",
+        r#"(?-u)^\S+ \S+ [^"]*\[([0-9]{2})/([A-Za-z]{3})/([0-9]{4}):([0-9]{2}):([0-9]{2}):([0-9]{2}) ([+-])([0-9]{2})([0-9]{2})\] ""#,
     )
 });
 static ERROR_TIME: LazyLock<Regex> = LazyLock::new(|| {
@@ -697,9 +695,8 @@ mod tests {
             "Failed publickey for root from 203.0.113.5 port 5555 ssh2: RSA SHA256:h7iyTLgacqkNUPJ2q64taoEVbGTCHUq1SMAbfzogiTQ",
             "Failed publickey for invalid user admin from 203.0.113.5 port 5555 ssh2: ED25519 SHA256:abc",
             "Failed publickey for root from 203.0.113.5 port 5555 ssh2: RSA-CERT SHA256:abc ID bob (serial 1) CA RSA SHA256:def",
-            // The key's own record can be followed by the authenticator's or hostbased's.
+            // The key's own record can be followed by the authenticator's signature count.
             "Failed publickey for root from 203.0.113.5 port 5555 ssh2: RSA SHA256:abc, signature count = 3",
-            "Failed hostbased for root from 203.0.113.5 port 5555 ssh2: RSA SHA256:abc, client user \"x\", client host \"y\"",
         ] {
             let line = line.as_bytes();
             assert_eq!(
@@ -723,6 +720,13 @@ mod tests {
         );
         assert_eq!(
             journal.scan(b"Failed password for root from 203.0.113.5 port 5555 ssh2 trailing"),
+            Scan::Miss
+        );
+        // Free-text hostbased method info cannot forge a trailing `from <ip>` either.
+        assert_eq!(
+            journal.scan(
+                br#"Failed hostbased for root from 203.0.113.5 port 5555 ssh2: RSA SHA256:abc, client user "x from 198.51.100.9 port 1 ssh2: RSA SHA256:k, client user "y", client host "h""#
+            ),
             Scan::Miss
         );
         // The opt-in pre-authentication lines: a host without password auth still counts.
@@ -1095,6 +1099,19 @@ mod tests {
         assert_eq!(
             access.sample_time(
                 b"1.2.3.4 - - [05/Dec/2026:01:02:03 +0530] \"GET / HTTP/1.1\" 200 1 \"-\" \"-\""
+            ),
+            Some(T0 - (4 * HOUR + 27 * 60_000 + 57_000))
+        );
+        // A fake CLF timestamp in User-Agent or $remote_user cannot override the real time field.
+        assert_eq!(
+            access.sample_time(
+                b"203.0.113.5 - - [2026-12-06T16:00:00+08:00] \"GET /login HTTP/1.1\" 401 1 \"-\" \"[01/Jan/2020:00:00:00 +0000]\""
+            ),
+            None
+        );
+        assert_eq!(
+            access.sample_time(
+                b"203.0.113.5 - [01/Jan/2020:00:00:00 +0000] [05/Dec/2026:01:02:03 +0530] \"GET / HTTP/1.1\" 401 1 \"-\" \"-\""
             ),
             Some(T0 - (4 * HOUR + 27 * 60_000 + 57_000))
         );

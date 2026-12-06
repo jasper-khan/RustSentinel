@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -169,13 +169,31 @@ impl Notes for Silent {
     fn note(&mut self, _text: String) {}
 }
 
+/// Per-source counters shown by `status` so a wrong unit name or format drift stands out.
+#[derive(Default)]
+pub struct SourceStats {
+    lines: AtomicU64,
+    hits: AtomicU64,
+    malformed: AtomicU64,
+}
+
+impl SourceStats {
+    pub fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.lines.load(Ordering::Relaxed),
+            self.hits.load(Ordering::Relaxed),
+            self.malformed.load(Ordering::Relaxed),
+        )
+    }
+}
+
 struct Ctx {
     jail: Arc<str>,
     source: Arc<str>,
     rules: Rules,
     tx: SyncSender<Msg>,
     stop: Arc<AtomicBool>,
-    malformed: u64,
+    stats: Arc<SourceStats>,
 }
 
 impl Notes for Ctx {
@@ -215,6 +233,7 @@ impl Ctx {
     /// `at`: the source's own time for the line, when it has one (the journal's entry
     /// timestamp); otherwise the preset reads it out of the line.
     fn scan_one_at(&mut self, line: &[u8], at: Option<Ms>) {
+        self.stats.lines.fetch_add(1, Ordering::Relaxed);
         let rules = self
             .rules
             .read()
@@ -222,6 +241,7 @@ impl Ctx {
             .clone();
         match rules.scan(line) {
             Scan::Hit(hit) => {
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 // The line's own time keeps `test` and the daemon in agreement: a backlog read
                 // late is scored exactly like the same lines replayed offline. Only the ban
                 // itself starts now, so it is not over before it was written.
@@ -240,11 +260,11 @@ impl Ctx {
             Scan::Malformed => {
                 // The first one, then one per thousand: a wrong log format shows up at
                 // once without flooding the journal.
-                self.malformed += 1;
-                if self.malformed == 1 || self.malformed.is_multiple_of(MALFORMED_EVERY) {
+                let total = self.stats.malformed.fetch_add(1, Ordering::Relaxed) + 1;
+                if total == 1 || total.is_multiple_of(MALFORMED_EVERY) {
                     self.send(Msg::Malformed {
                         source: self.source.clone(),
-                        total: self.malformed,
+                        total,
                     });
                 }
             }
@@ -616,6 +636,7 @@ pub struct SourceHandle {
     pub jail: Arc<str>,
     pub source: LogSource,
     pub rules: Rules,
+    pub stats: Arc<SourceStats>,
     stop: Arc<AtomicBool>,
     /// Closing this pipe tells the follower process to kill journalctl and exit.
     pipe: Arc<Mutex<Option<ChildStdin>>>,
@@ -629,13 +650,14 @@ impl SourceHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let pipe = Arc::new(Mutex::new(None));
         let rules: Rules = Arc::new(RwLock::new(jail.matcher.clone()));
+        let stats: Arc<SourceStats> = Arc::default();
         let ctx = Ctx {
             jail: jail.name.clone(),
             source,
             rules: rules.clone(),
             tx,
             stop: stop.clone(),
-            malformed: 0,
+            stats: stats.clone(),
         };
         let thread = match &jail.source {
             LogSource::File(path) => {
@@ -659,6 +681,7 @@ impl SourceHandle {
             jail: jail.name.clone(),
             source: jail.source.clone(),
             rules,
+            stats,
             stop,
             pipe,
             thread: Some(thread),
@@ -806,7 +829,7 @@ mod tests {
             rules: Arc::new(RwLock::new(Arc::new(matcher))),
             tx,
             stop: Arc::new(AtomicBool::new(false)),
-            malformed: 0,
+            stats: Arc::default(),
         };
         // The journal's entry time wins over the moment the line is read.
         ctx.scan_one_at(b"192.0.2.1", Some(1_700_000_000_123));
@@ -832,7 +855,7 @@ mod tests {
             rules: Arc::new(RwLock::new(Arc::new(Matcher::sshd(false, false)))),
             tx,
             stop: Arc::new(AtomicBool::new(false)),
-            malformed: 0,
+            stats: Arc::default(),
         };
         ctx.scan_one(
             b"2026-12-05T01:44:42.123456+00:00 host sshd-auth[9]: \
@@ -906,7 +929,7 @@ mod tests {
             rules: Arc::new(RwLock::new(Arc::new(matcher))),
             tx,
             stop: Arc::clone(&stop),
-            malformed: 0,
+            stats: Arc::default(),
         };
         stop.store(true, Ordering::Relaxed);
         let (done, finished) = channel();
@@ -920,5 +943,39 @@ mod tests {
         );
         worker.join().unwrap();
         drop(rx);
+    }
+
+    #[test]
+    fn source_stats_count_lines_hits_and_malformed() {
+        use crate::config::{Address, WebOpts};
+        use std::sync::mpsc::sync_channel;
+
+        let (tx, _rx) = sync_channel(4);
+        let matcher = Matcher::nginx_access(WebOpts {
+            address: Address::RemoteIp,
+            status_weight: WebOpts::DEFAULT_STATUS.into(),
+            path_weight: WebOpts::DEFAULT_PATHS
+                .iter()
+                .map(|(p, w)| ((*p).to_string(), *w))
+                .collect(),
+            hosts: Vec::new(),
+        });
+        let stats: Arc<SourceStats> = Arc::default();
+        let mut ctx = Ctx {
+            jail: "web".into(),
+            source: "file:/var/log/nginx/access.log".into(),
+            rules: Arc::new(RwLock::new(Arc::new(matcher))),
+            tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            stats: stats.clone(),
+        };
+        ctx.scan_one(
+            b"203.0.113.5 - - [05/Dec/2026:01:02:03 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" \"-\"",
+        );
+        ctx.scan_one(
+            b"203.0.113.5 - - [05/Dec/2026:01:02:04 +0000] \"GET /admin HTTP/1.1\" 401 1 \"-\" \"-\"",
+        );
+        ctx.scan_one(b"{\"json\":\"format_drift\"}");
+        assert_eq!(stats.snapshot(), (3, 1, 1));
     }
 }

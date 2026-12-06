@@ -3,6 +3,22 @@
 All notable changes to RustSentinel. The format follows Keep a Changelog; the project uses
 semantic versioning once the 1.0 line starts.
 
+## 1.0.2 - 2026-12-06
+
+Static musl release, status visibility and parser hardening; no configuration change is required.
+
+- Release binaries now target `x86_64-unknown-linux-musl` (statically linked), so upgrades no
+  longer depend on the build host's glibc version.
+- `status` reports `state=write_failed (<reason>)` when saving `state.json` fails at runtime
+  instead of `state=ok`, and prints per-source `lines`, `hits` and `malformed` counters on
+  `followed sources` so a wrong unit name or log format drift shows up immediately.
+- `nginx_access` timestamp extraction is anchored before the request quote so attacker-controlled
+  `User-Agent` or `$remote_user` text cannot forge the live scoring window.
+- SSH failure matching drops free-text `hostbased` `client user`/`client host` suffixes to
+  prevent trailing IP spoofing when `HostbasedAuthentication` is enabled.
+- `configs/example.toml` and `README.md` clarify that socket-activated SSH (`ssh@....service`)
+  should follow `/var/log/auth.log` instead of `journal = "ssh@.service"`.
+
 ## 1.0.1 - 2026-12-06
 
 Audit fixes; no configuration change is required.

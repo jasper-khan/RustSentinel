@@ -195,6 +195,8 @@ struct Engine {
     tx: Option<SyncSender<Msg>>,
     /// Whether `state.json` holds everything that is in memory.
     persisted: bool,
+    /// Set when the last write of `state.json` failed; cleared once a save succeeds.
+    persist_error: Option<String>,
     flush_due: Option<Instant>,
     expiry_due: Option<Instant>,
     last_commit: Option<Instant>,
@@ -700,6 +702,7 @@ impl Engine {
             sources: Vec::new(),
             tx,
             persisted: true,
+            persist_error: None,
             flush_due: None,
             expiry_due: expiry_due.or(Some(never)),
             last_commit: None,
@@ -730,9 +733,11 @@ impl Engine {
         match self.state.save(&self.state_path) {
             Ok(()) => {
                 self.persisted = true;
+                self.persist_error = None;
                 Ok(())
             }
             Err(e) => {
+                self.persist_error = Some(e.to_string());
                 self.retry_later();
                 audit!(
                     "error",
@@ -790,7 +795,16 @@ impl Engine {
             if let Err(e) = self.fw.apply(&script) {
                 audit!("error", "nft_failed", "trigger" = trigger, "error" = &e);
                 self.state.dirty_kernel = true;
-                self.persisted = self.state.save(&self.state_path).is_ok();
+                match self.state.save(&self.state_path) {
+                    Ok(()) => {
+                        self.persisted = true;
+                        self.persist_error = None;
+                    }
+                    Err(save_err) => {
+                        self.persisted = false;
+                        self.persist_error = Some(save_err.to_string());
+                    }
+                }
                 // A refusal nft will not take back (permission, syntax, a missing table)
                 // needs a repair, not another try.
                 self.reconcile_soon = !matches!(e, FwError::Transient(_));
@@ -1036,6 +1050,7 @@ impl Engine {
         }
         let before = self.state.clone();
         let was_persisted = self.persisted;
+        let prev_persist_error = self.persist_error.clone();
         let prev_flush = self.flush_due;
         let (ban, evicted) = self.state.ban(
             key,
@@ -1055,6 +1070,7 @@ impl Engine {
             // retry cannot bring back a ban the administrator was told had failed.
             self.state = before;
             self.persisted = was_persisted;
+            self.persist_error = prev_persist_error;
             self.flush_due = prev_flush;
         } else {
             audit!(
@@ -1096,6 +1112,7 @@ impl Engine {
             Key::fold(ip, self.cfg.ipv6_prefix).ok_or_else(|| format!("{ip} is never banned"))?;
         let before = self.state.clone();
         let was_persisted = self.persisted;
+        let prev_persist_error = self.persist_error.clone();
         let prev_flush = self.flush_due;
         let lifted = self.state.unban(&key, jail, now_ms());
         if lifted.is_empty() {
@@ -1115,6 +1132,7 @@ impl Engine {
             // Not on disk: undo it, exactly like manual_ban.
             self.state = before;
             self.persisted = was_persisted;
+            self.persist_error = prev_persist_error;
             self.flush_due = prev_flush;
         } else {
             for ban in &lifted {
@@ -1403,9 +1421,13 @@ impl Engine {
             let _ = writeln!(out, "state=degraded: {reason}; kernel rules were left as they are and writes are paused");
         });
         if damaged.is_none() {
+            let state = match &self.persist_error {
+                Some(reason) if !self.persisted => format!("write_failed ({reason})"),
+                _ => "ok".to_string(),
+            };
             let _ = writeln!(
                 out,
-                "state=ok active_bans={} (capacity {}) dirty_kernel={}",
+                "state={state} active_bans={} (capacity {}) dirty_kernel={}",
                 self.state.len(),
                 self.cfg.max_bans,
                 self.state.dirty_kernel
@@ -1471,7 +1493,14 @@ impl Engine {
             let followed: Vec<String> = self
                 .sources
                 .iter()
-                .map(|handle| format!("{} ({})", handle.jail, handle.source.label()))
+                .map(|handle| {
+                    let (lines, hits, malformed) = handle.stats.snapshot();
+                    format!(
+                        "{} ({}, lines={lines} hits={hits} malformed={malformed})",
+                        handle.jail,
+                        handle.source.label()
+                    )
+                })
                 .collect();
             let _ = writeln!(
                 out,
@@ -1712,12 +1741,22 @@ mod tests {
             assert!(err.contains("state file not saved"), "{trigger}: {err}");
             assert_eq!(calls(&dir), "", "{trigger} reached nft");
         }
+        let status = engine.status_text(true);
+        assert!(status.contains("state=write_failed ("), "{status}");
+        assert!(!status.contains("state=ok"), "{status}");
         assert!(
             engine.state.bans().next().is_some(),
             "the ban stays in memory for a retry"
         );
+        // Once the directory exists again, saving clears the write_failed status back to ok.
+        std::fs::create_dir(dir.join("missing-dir")).unwrap();
+        engine.commit("flush").unwrap();
+        assert!(engine.status_text(true).contains("state=ok"));
+        std::fs::remove_file(dir.join("missing-dir/state.json")).unwrap();
+        std::fs::remove_dir(dir.join("missing-dir")).unwrap();
         std::fs::remove_file(dir.join("config.toml")).unwrap();
         std::fs::remove_file(&nft).unwrap();
+        std::fs::remove_file(dir.join("calls.log")).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
 
@@ -1766,11 +1805,12 @@ mod tests {
     #[test]
     fn a_ban_starts_when_it_is_raised_not_when_the_line_was_written() {
         let mut engine = engine(SSHD);
+        let before = now_ms();
         for at in [1_000, 2_000, 3_000] {
             hit(&mut engine, "203.0.113.5", at);
         }
         let ban = engine.state.bans().next().unwrap();
-        assert_eq!(ban.created_at, now_ms());
+        assert!(ban.created_at >= before && ban.created_at <= now_ms());
         assert!(ban.expires_at.unwrap() > ban.created_at);
         assert_eq!(ban.expires_at.unwrap() - ban.created_at, 20_000);
     }
