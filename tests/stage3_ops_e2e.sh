@@ -601,7 +601,297 @@ else
 fi
 check "the damaged state is reported as degraded" grep -q "state=degraded" <<<"$STATUS_OUT"
 check "the kernel view is still shown" grep -q "kernel=table inet rustsentinel present" <<<"$STATUS_OUT"
+
+echo "== 12. a damaged state never lifts a ban: not at shutdown, not at reload =="
+CFG="$WORK/base.toml"
+write_base
 cp "$WORK/state-good.json" "$STATE_DIR/state.json"
+rb_start || { fail "the daemon did not start for the damaged-state test"; stage_done stage3; exit 1; }
+PID=$(rb_pid)
+rb ban "$B" permanent >/dev/null || fail "the permanent ban failed"
+wait_elem s4_all "$B" 3 || fail "the permanent ban is not in the kernel"
+rb_stop
+# The state as the daemon saved it, ban included: this is what a restart has to find again.
+cp "$STATE_DIR/state.json" "$WORK/state-banned.json"
+printf '{ this is not json\n' >"$STATE_DIR/state.json"
+MARK=$(count_log "event=state_damaged")
+rb_start || { fail "the daemon did not start on a damaged state"; stage_done stage3; exit 1; }
+DAMAGED_PID=$(rb_pid)
+if wait_for "test \"\$(grep -c 'event=state_damaged' \$DAEMON_LOG)\" -gt $MARK" 5; then
+    pass "the damaged state is reported at startup"
+else
+    fail "the damaged state was not reported"
+fi
+check "the daemon with a damaged state says writes are paused" grep -q "writes paused" "$DAEMON_LOG"
+check "a manual ban is refused while the state is damaged" bash -c '! ip netns exec "$1" "$2" ban "$3" 5m -c "$4" --state-dir "$5" --socket "$6" --nft "$7" >/dev/null 2>&1' _ "$SUT" "$BIN" "$C" "$CFG" "$STATE_DIR" "$SOCK" "$NFT"
+sleep 2.5
+check "two reconcile cycles left the kernel ban alone" test "$(elem_left s4_all "$B")" = permanent
+kill "$DAMAGED_PID" 2>/dev/null
+wait_for '! kill -0 "$DAMAGED_PID" 2>/dev/null' 5 || kill -9 "$DAMAGED_PID"
+check "the shutdown of a damaged daemon left the kernel ban alone" test "$(elem_left s4_all "$B")" = permanent
+cp "$WORK/state-banned.json" "$STATE_DIR/state.json"
+rb_start || { fail "the daemon did not start after the damaged-state test"; stage_done stage3; exit 1; }
+PID=$(rb_pid)
+check "the restored state still holds the ban" bash -c 'grep -Eq "^$1 \| manual \| all \|" <<<"$2"' _ "$B" "$(rb status)"
+rb unban "$B" >/dev/null
+
+echo "== 13. lifting the last ban of a removed jail's scope reaches the kernel without a daemon =="
+# An automatic ban in the port scope, raised through the extra jail's own source.
+write_base
+cat >>"$CFG" <<EOF
+
+[jail.extra]
+enabled = true
+preset = "sshd"
+log = "$WORK/auth.log"
+mode = "enforce"
+ports = [8082]
+window = "1m"
+threshold = 3
+ban_time = "600s"
+ban_time_factor = 1.0
+EOF
+rb reload >/dev/null 2>&1 || fail "the extra-port reload was refused"
+file_fail 3 "$E"
+wait_for 'test "$(elem_left s4_8082 '"$E"')" != absent' 5 || fail "the port-scope ban did not reach the kernel"
+# Drop the jail while its ban lives; the ban keeps the set alive (sets_in_use).
+write_base
+rb reload >/dev/null 2>&1 || fail "the reload that removes the extra jail failed"
+wait_for 'test "$(elem_left s4_8082 '"$E"')" != absent' 3 || fail "the ban was lost with the jail"
+rb_stop
+PID=
+# Offline: no reconcile runs any more. Lifting the port source must delete the element now;
+# the bug left it in the kernel until the ban expired or the daemon started again.
+rb unban "$E" --jail extra >/dev/null || fail "the offline unban of the port source failed"
+check "the port-scope element is gone right after the offline unban" test "$(elem_left s4_8082 "$E")" = absent
+check "the jail's set itself is left for the next start to clean up" test -n "$(nft_sut list set inet rustsentinel s4_8082 2>/dev/null)"
+check "the other source of the address is still banned" status_has "$E" file all 1
+rb unban "$E" >/dev/null
+rb_start || { fail "the daemon did not start after the offline unban"; stage_done stage3; exit 1; }
+PID=$(rb_pid)
+check "the next start has nothing to repair after the offline unban" status_says "0 difference(s) between state and kernel"
+
+echo "== 14. a changed chain default policy is a structure to repair =="
+CFG="$WORK/base.toml"
+write_base
+rb reload >/dev/null 2>&1 || fail "the base reload failed"
+sleep 0.5
+# Recreate the chain with a drop policy but the same rules: only the policy differs.
+nft_sut delete chain inet rustsentinel prerouting
+nft_sut add chain inet rustsentinel prerouting "{ type filter hook prerouting priority -110; policy drop; }"
+nft_sut add rule inet rustsentinel prerouting iifname "lo" return
+nft_sut add rule inet rustsentinel prerouting ip saddr @allow_v4 return
+nft_sut add rule inet rustsentinel prerouting ip6 saddr @allow_v6 return
+nft_sut add rule inet rustsentinel prerouting ip saddr @s4_all counter drop
+nft_sut add rule inet rustsentinel prerouting ip6 saddr @s6_all counter drop
+if POLICY_STATUS=$(rb status); then
+    check "a changed default policy is not reported as structure ok" bash -c '! grep -q "structure ok" <<<"$1"' _ "$POLICY_STATUS"
+else
+    fail "status failed while the default policy was changed"
+fi
+if wait_for 'rb status | grep -q "structure ok"' 8; then
+    pass "the reconcile repaired the changed default policy"
+else
+    fail "the changed default policy was never repaired"
+fi
+check "state and kernel agree again after the policy repair" status_says "0 difference(s) between state and kernel"
+
+echo "== 15. an expression the generator never writes is a structure to repair =="
+write_base
+rb reload >/dev/null 2>&1 || fail "the base reload failed"
+sleep 0.5
+# Same rules, one carrying a rate limit: the rule's effect changed, its match alone did not.
+nft_sut delete chain inet rustsentinel prerouting
+nft_sut add chain inet rustsentinel prerouting "{ type filter hook prerouting priority -110; policy accept; }"
+nft_sut add rule inet rustsentinel prerouting iifname "lo" return
+nft_sut add rule inet rustsentinel prerouting ip saddr @allow_v4 return
+nft_sut add rule inet rustsentinel prerouting ip6 saddr @allow_v6 return
+nft_sut add rule inet rustsentinel prerouting ip saddr @s4_all limit rate 1/second counter drop
+nft_sut add rule inet rustsentinel prerouting ip6 saddr @s6_all counter drop
+if LIMIT_STATUS=$(rb status); then
+    check "a rate limit the generator never writes is not structure ok" bash -c '! grep -q "structure ok" <<<"$1"' _ "$LIMIT_STATUS"
+else
+    fail "status failed while the rate-limited rule was installed"
+fi
+if wait_for 'rb status | grep -q "structure ok"' 8; then
+    pass "the reconcile replaced the rate-limited rule"
+else
+    fail "the rate-limited rule was never repaired"
+fi
+check "state and kernel agree after the rate-limit repair" status_says "0 difference(s) between state and kernel"
+
+echo "== 15b. a port range next to the configured port is a structure to repair =="
+write_base
+cat >>"$CFG" <<EOF
+
+[jail.extra]
+enabled = true
+preset = "sshd"
+log = "$WORK/auth.log"
+mode = "enforce"
+ports = [8080]
+window = "1m"
+threshold = 3
+ban_time = "60s"
+ban_time_factor = 1.0
+EOF
+rb reload >/dev/null 2>&1 || fail "the port-jail reload failed"
+wait_for 'nft_sut list chain inet rustsentinel prerouting | grep -q "tcp dport 8080 ip saddr @s4_8080"' 5 ||
+    fail "the daemon did not generate the port rule"
+# Baseline: unchanged generated rules are structure ok, so a later difference can only come
+# from the byte this section changes.
+if BASE_STATUS=$(rb status); then
+    if grep -q "structure ok" <<<"$BASE_STATUS"; then
+        pass "the generated port rule is structure ok before the range is widened"
+    else
+        fail "the generated port rule was not structure ok before the change"; cat <<<"$BASE_STATUS"
+    fi
+else
+    fail "status failed on the unchanged generated table"
+fi
+# Widen only that rule, in place: same position and order as the daemon generated, so the
+# range is the only difference the read-back can see.
+HANDLE=$(nft_sut -a list chain inet rustsentinel prerouting |
+    awk '/tcp dport 8080 ip saddr @s4_8080/ { print $NF; exit }')
+[ -n "$HANDLE" ] || fail "the port rule's handle was not readable"
+nft_sut replace rule inet rustsentinel prerouting handle "$HANDLE" \
+    tcp dport "{ 8080, 8081-8090 }" ip saddr @s4_8080 counter drop ||
+    fail "the widened port rule was not installed"
+if nft_sut -a list chain inet rustsentinel prerouting | grep -q "8080-8090"; then
+    pass "the v4 port rule really now matches a wider range"
+else
+    fail "the widened rule was not in the kernel, so the check below would prove nothing"
+fi
+if RANGE_STATUS=$(rb status); then
+    if grep -q "structure ok" <<<"$RANGE_STATUS"; then
+        fail "a widened port range was reported as structure ok"
+    else
+        pass "a port range wider than the configuration is not structure ok"
+    fi
+else
+    fail "status failed while the port range was installed"
+fi
+if wait_for 'rb status | grep -q "structure ok"' 8; then
+    pass "the reconcile replaced the widened port rule"
+else
+    fail "the widened port rule was never repaired"
+fi
+# Read the chain in this shell: a failed read must fail the assertions below, not pass them.
+if ! nft_sut -a list chain inet rustsentinel prerouting >"$WORK/chain-15b.txt"; then
+    fail "the repaired chain could not be read back from the kernel"
+else
+    if grep -q "tcp dport 8080 ip saddr @s4_8080 counter" "$WORK/chain-15b.txt"; then
+        pass "the target rule is back and matches only the configured port"
+    else
+        fail "the target rule was not restored"
+    fi
+    if grep -qE "8081-8090|8080-8090" "$WORK/chain-15b.txt"; then
+        fail "the widened range is still in the chain"
+    else
+        pass "the widened range is gone from the chain"
+    fi
+    if test "$(grep -c "tcp dport" "$WORK/chain-15b.txt")" = 2; then
+        pass "the chain holds exactly the two generated port rules again"
+    else
+        fail "the chain's port rules are not the generated layout"
+    fi
+fi
+check "state and kernel agree after the port-range repair" status_says "0 difference(s) between state and kernel"
+
+echo "== 16. a slow status reader cannot hold the engine past the reply deadline =="
+rb_stop
+PID=
+# A status reply far larger than the socket buffers, read 1 KiB per 20 ms: without a
+# whole-reply deadline the engine would stay in write_all for tens of seconds.
+python3 - "$STATE_DIR/state.json" <<'PY'
+import json, sys, time
+now = int(time.time() * 1000)
+bans = [
+    {"ip": f"10.100.{(i // 256) % 256}.{i % 256}", "jail": "manual", "set": "all",
+     "expires_at": now + 3_600_000, "strikes": 1, "created_at": now}
+    for i in range(1, 30001)
+]
+json.dump({"format": 1, "bans": bans, "recidivism": [], "dirty_kernel": False},
+          open(sys.argv[1], "w"))
+PY
+cat >"$WORK/slow_read.py" <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall(b"status\n")
+s.shutdown(socket.SHUT_WR)
+try:
+    while s.recv(1024):
+        time.sleep(0.02)
+except OSError:
+    pass
+PY
+write_base
+sed '1i max_bans = 40000' "$WORK/base.toml" >"$WORK/many.toml"
+CFG="$WORK/many.toml"
+rb_start 30 || { fail "the daemon did not start over 30000 bans"; stage_done stage3; exit 1; }
+PID=$(rb_pid)
+wait_for 'test "$(nft_sut -j list set inet rustsentinel s4_all | jq "[.nftables[] | .set? // empty | .elem // [] | length] | add")" = 30000' 30 ||
+    fail "the 30000 bans did not reach the kernel"
+ip netns exec "$SUT" python3 "$WORK/slow_read.py" "$SOCK" &
+SLOW=$!
+sleep 0.3
+T0=$(now_ms)
+rb ban 10.200.99.90 1m >/dev/null || fail "the ban raised behind the slow reader failed"
+ELAPSED=$(( $(now_ms) - T0 ))
+check "a slow status reader releases the engine within the reply deadline (${ELAPSED}ms)" between 3000 "$ELAPSED" 9000
+kill "$SLOW" 2>/dev/null
+pkill -f "$WORK/slow_read.py" 2>/dev/null || true
+wait "$SLOW" 2>/dev/null
+check "the ban raised behind the slow reader is in the kernel" test "$(elem_left s4_all 10.200.99.90)" != absent
+# A daemon reply cut before its trailer must make the CLI exit non-zero, not print a
+# partial status as success; the same reply with its trailer still prints normally.
+cat >"$WORK/fake_daemon.py" <<'PY'
+import os, socket, sys, threading, time
+path, mode = sys.argv[1], sys.argv[2]
+body = b"OK daemon=fake\nstate=ok\n"
+payload = body if mode == "partial" else body + b"\x1fEND\x1f %d\n" % len(body)
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path)
+srv.listen(1)
+def serve():
+    conn, _ = srv.accept()
+    conn.recv(4096)
+    conn.sendall(payload)
+    conn.close()
+threading.Thread(target=serve, daemon=True).start()
+# Stay up until killed: reading stdin can hit EOF at once under the test runner, which
+# would leave a socket file nobody listens on and send the CLI down its offline path.
+while True:
+    time.sleep(1)
+PY
+FAKE_SOCK="$WORK/fake.sock"
+python3 "$WORK/fake_daemon.py" "$FAKE_SOCK" partial &
+FAKE=$!
+sleep 0.5
+if ip netns exec "$SUT" "$BIN" status -c "$CFG" --state-dir "$STATE_DIR" --socket "$FAKE_SOCK" --nft "$NFT" >"$WORK/partial.out" 2>&1; then
+    fail "a status reply cut before its trailer was accepted as complete"
+else
+    pass "a status reply cut before its trailer makes the CLI fail"
+fi
+check "the cut reply did not pass for a finished status" bash -c '! grep -q "daemon=fake" "$1"' _ "$WORK/partial.out"
+check "the CLI really talked to the fake daemon, not its offline fallback" bash -c '! grep -q "daemon=stopped" "$1"' _ "$WORK/partial.out"
+kill "$FAKE" 2>/dev/null; wait "$FAKE" 2>/dev/null
+python3 "$WORK/fake_daemon.py" "$FAKE_SOCK" whole &
+FAKE=$!
+sleep 0.4
+if ip netns exec "$SUT" "$BIN" status -c "$CFG" --state-dir "$STATE_DIR" --socket "$FAKE_SOCK" --nft "$NFT" >"$WORK/whole.out" 2>&1; then
+    pass "a complete reply with its trailer still prints and exits 0"
+else
+    fail "a complete reply was refused"
+fi
+check "the complete reply was printed in full" grep -q "state=ok" "$WORK/whole.out"
+kill "$FAKE" 2>/dev/null; wait "$FAKE" 2>/dev/null
+CFG="$WORK/base.toml"
 
 echo "== teardown =="
 rb_stop

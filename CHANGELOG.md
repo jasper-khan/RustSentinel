@@ -3,6 +3,27 @@
 All notable changes to RustSentinel. The format follows Keep a Changelog; the project uses
 semantic versioning once the 1.0 line starts.
 
+## 1.0.1 - 2026-12-06
+
+Audit fixes; no configuration change is required.
+
+- A damaged `state.json` no longer lets shutdown, reconcile or reload push the in-memory
+  state into the kernel: every kernel write first proves the state file was saved.
+- IPv6 prefixes that are not byte-aligned (`/65`..`/127`) fold to the right network, so two
+  addresses of one `/64` stay distinct instead of merging.
+- SSH failures whose line ends in OpenSSH's key suffix (`ssh2: RSA SHA256:...`, certificates,
+  `signature count`, `client user/host`) are scored in both file and journal sources.
+- ISO 8601 file timestamps (fraction and zone included) keep the event time in the live
+  daemon and in `test`, so a drained backlog is scored like a replay.
+- `status` treats a changed chain policy, a changed rule protocol/field/operator, a rate
+  limit, and a port range in a `dport` set as a structure to repair.
+- Lifting the last ban of a removed jail's port scope now deletes the kernel element even
+  with the daemon stopped.
+- A client that reads slowly or stops reading can no longer hold the engine: the whole reply
+  has a deadline, and a reply cut short is reported as an error instead of a partial success.
+- The `client_ip` notice and README state that the enforcing host must see the client's
+  address on inbound packets.
+
 ## 1.0.0 - 2026-12-05
 
 First stable release.

@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use crate::config::{Jail, Source as LogSource};
 use crate::matcher::{Matcher, Scan};
-use crate::state::now_ms;
+use crate::state::{now_ms, Ms};
 use crate::Msg;
 
 /// A line longer than this is dropped whole, up to its newline; what follows is still read.
@@ -209,6 +209,12 @@ impl Ctx {
     }
 
     fn scan_one(&mut self, line: &[u8]) {
+        self.scan_one_at(line, None);
+    }
+
+    /// `at`: the source's own time for the line, when it has one (the journal's entry
+    /// timestamp); otherwise the preset reads it out of the line.
+    fn scan_one_at(&mut self, line: &[u8], at: Option<Ms>) {
         let rules = self
             .rules
             .read()
@@ -216,13 +222,19 @@ impl Ctx {
             .clone();
         match rules.scan(line) {
             Scan::Hit(hit) => {
+                // The line's own time keeps `test` and the daemon in agreement: a backlog read
+                // late is scored exactly like the same lines replayed offline. Only the ban
+                // itself starts now, so it is not over before it was written.
+                let at = at
+                    .or_else(|| rules.sample_time(line))
+                    .unwrap_or_else(now_ms);
                 // Blocking on a full queue is the back-pressure: nothing is ever dropped
                 // unless the source is being stopped.
                 self.send(Msg::Hit {
                     jail: self.jail.clone(),
                     ip: hit.ip,
                     weight: hit.weight,
-                    at: now_ms(),
+                    at,
                 });
             }
             Scan::Malformed => {
@@ -457,6 +469,9 @@ fn file_loop(mut ctx: Ctx, mut follow: Follow, stop: Arc<AtomicBool>) {
 struct JournalEntry {
     #[serde(rename = "__CURSOR", default)]
     cursor: Option<String>,
+    /// Microseconds since the epoch: the moment the line was written, not read.
+    #[serde(rename = "__REALTIME_TIMESTAMP", default)]
+    timestamp: Option<String>,
     #[serde(rename = "MESSAGE", default)]
     message: Option<JournalMessage>,
 }
@@ -535,9 +550,14 @@ fn follow_journal(
         if let Some(seen) = entry.cursor {
             *cursor = Some(seen);
         }
+        // The journal knows exactly when the line was written; a MESSAGE alone may not.
+        let at = entry
+            .timestamp
+            .and_then(|at| at.parse::<u64>().ok())
+            .map(|micros| micros / 1000);
         match entry.message {
-            Some(JournalMessage::Text(text)) => ctx.scan_one(text.as_bytes()),
-            Some(JournalMessage::Bytes(bytes)) => ctx.scan_one(&bytes),
+            Some(JournalMessage::Text(text)) => ctx.scan_one_at(text.as_bytes(), at),
+            Some(JournalMessage::Bytes(bytes)) => ctx.scan_one_at(&bytes, at),
             None => {}
         }
     }
@@ -770,6 +790,66 @@ mod tests {
     }
 
     #[test]
+    fn a_hit_carries_the_event_time_the_source_gave_it() {
+        use crate::config::CustomRule;
+        use std::sync::mpsc::sync_channel;
+
+        let (tx, rx) = sync_channel(4);
+        let matcher = Matcher::custom(&[CustomRule {
+            pattern: "(?P<ip>[0-9.]+)".into(),
+            weight: 1,
+        }])
+        .unwrap();
+        let mut ctx = Ctx {
+            jail: "test".into(),
+            source: "test".into(),
+            rules: Arc::new(RwLock::new(Arc::new(matcher))),
+            tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            malformed: 0,
+        };
+        // The journal's entry time wins over the moment the line is read.
+        ctx.scan_one_at(b"192.0.2.1", Some(1_700_000_000_123));
+        assert!(matches!(rx.recv().unwrap(), Msg::Hit { at, .. } if at == 1_700_000_000_123));
+        // Without one, a line the preset cannot time still counts as read now.
+        let before = now_ms();
+        ctx.scan_one(b"192.0.2.2");
+        let at = match rx.recv().unwrap() {
+            Msg::Hit { at, .. } => at,
+            _ => panic!("the line did not produce a hit"),
+        };
+        assert!(at >= before && at <= now_ms());
+    }
+
+    #[test]
+    fn an_ssh_file_line_with_an_iso_timestamp_keeps_its_event_time() {
+        use std::sync::mpsc::sync_channel;
+
+        let (tx, rx) = sync_channel(1);
+        let mut ctx = Ctx {
+            jail: "sshd".into(),
+            source: "file".into(),
+            rules: Arc::new(RwLock::new(Arc::new(Matcher::sshd(false, false)))),
+            tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            malformed: 0,
+        };
+        ctx.scan_one(
+            b"2026-12-05T01:44:42.123456+00:00 host sshd-auth[9]: \
+              Failed password for root from 192.0.2.9 port 5555 ssh2",
+        );
+        match rx.recv().unwrap() {
+            Msg::Hit { at, .. } => {
+                assert_eq!(
+                    at,
+                    1_796_428_800_000 + 3_600_000 + 44 * 60_000 + 42_000 + 123
+                )
+            }
+            _ => panic!("the line did not produce a hit"),
+        }
+    }
+
+    #[test]
     fn journal_messages_keep_text_and_byte_arrays() {
         let text: JournalEntry =
             serde_json::from_slice(br#"{"__CURSOR":"c1","MESSAGE":"hello"}"#).unwrap();
@@ -781,6 +861,11 @@ mod tests {
             matches!(bytes.message, Some(JournalMessage::Bytes(b)) if b == b"Fail"),
             "a byte-array MESSAGE must not be dropped"
         );
+        let timed: JournalEntry = serde_json::from_slice(
+            br#"{"__CURSOR":"c3","__REALTIME_TIMESTAMP":"1704067200123456","MESSAGE":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(timed.timestamp.as_deref(), Some("1704067200123456"));
     }
 
     #[test]

@@ -205,6 +205,10 @@ A ban is by address. For web logs the address the log names is the important par
   It is only trustworthy when the proxy overwrites the header (`proxy_set_header
   X-Forwarded-For $remote_addr`; Caddy `trusted_proxies`), and when untrusted clients
   cannot reach the origin directly. Otherwise a client chooses which address gets banned.
+  A ban by `client_ip` only drops packets when this host sees that address on its inbound
+  packets: when the proxy or CDN runs on another machine, the client's packets arrive from
+  the proxy, so the ban drops nothing. Enforce on the host that receives the client's
+  packets, or use the proxy's own limits.
 - At the origin of a CDN the logged peer is usually the CDN edge; no origin log names the
   real client. Keep `report_only` there, or use the CDN's own rate limits.
 

@@ -75,7 +75,8 @@ window = "1m"
 threshold = 10
 ban_time = "10m"
 # address = "remote_ip"                  # the peer of the connection (default)
-# address = "client_ip"                  # the first X-Forwarded-For hop
+# address = "client_ip"                  # first X-Forwarded-For hop; enforce only where
+#                                        # the client's own packets arrive
 # status_weight = { 401 = 2, 403 = 2 }   # status 404 stays off unless listed
 # path_weight = { ".env" = 20, ".git" = 20 }
 

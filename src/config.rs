@@ -110,6 +110,23 @@ impl Scope {
         (format!("s4_{suffix}"), format!("s6_{suffix}"))
     }
 
+    /// The inverse of `set_names`, for reading back which scope an old kernel set belonged to.
+    pub fn from_set_name(name: &str) -> Option<Scope> {
+        let suffix = name
+            .strip_prefix("s4_")
+            .or_else(|| name.strip_prefix("s6_"))?;
+        if suffix == "all" {
+            return Some(Scope::All);
+        }
+        let ports = suffix
+            .split('_')
+            .map(|port| port.parse::<u16>().ok())
+            .collect::<Option<Vec<u16>>>()?;
+        let scope = Scope::ports(ports).ok()?;
+        let (_, v6) = scope.set_names();
+        (v6 == format!("s6_{suffix}")).then_some(scope)
+    }
+
     pub fn label(&self) -> String {
         match self {
             Scope::All => "all".into(),
@@ -752,7 +769,7 @@ pub fn report(cfg: &Config) -> String {
         {
             let _ = writeln!(
                 out,
-                "  notice: addresses come from client_ip. That field is only what the log says: the proxy in front must overwrite what clients send (Caddy: trusted_proxies; nginx: real_ip), or a client picks who gets banned."
+                "  notice: addresses come from client_ip. That field is only what the log says: the proxy in front must overwrite what clients send (Caddy: trusted_proxies; nginx: real_ip), or a client picks who gets banned. A ban only drops packets when this host sees that address on inbound packets: a proxy or CDN on another machine means the client's packets arrive from the proxy and the ban drops nothing."
             );
         }
         if jail.enabled && jail.mode == Mode::ReportOnly {

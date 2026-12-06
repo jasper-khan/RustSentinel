@@ -68,7 +68,7 @@ fn mask(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
     let mut octets = addr.octets();
     for (i, byte) in octets.iter_mut().enumerate() {
         let keep = usize::from(len).saturating_sub(i * 8).min(8);
-        *byte &= u8::try_from(0xff_u16 << (8 - keep)).unwrap_or(0);
+        *byte &= if keep == 0 { 0 } else { 0xff_u8 << (8 - keep) };
     }
     Ipv6Addr::from(octets)
 }
@@ -184,18 +184,35 @@ pub enum Scan {
     Malformed,
 }
 
+/// What OpenSSH appends after the failure's `ssh2` (auth.c, `format_method_key`): the key
+/// type and fingerprint, a certificate also `ID <id> (serial <n>) CA <type> <fp>`, the
+/// `, signature count = <n>` authenticator record, and hostbased's `, client user "..",
+/// client host ".."`. Only these shapes count. A GSSAPI display name is free text, so such
+/// a line is left unmatched rather than letting it forge a trailing `from <ip> port <n>
+/// ssh2`. The user part is greedy and the tail is anchored, so the address is the line's
+/// last real suffix.
+///
+/// shortcut: free-text method info (GSSAPI) and hostbased certificates with a quoted ID are
+/// not scored, extend this pattern when those hosts need to count.
+const SSHD_FAILURE_TAIL: &str = concat!(
+    r#"ssh2(?:: [A-Za-z0-9][A-Za-z0-9@._+-]* [A-Za-z0-9+/=:._-]+"#,
+    r#"(?: ID [^ \t]+ \(serial [0-9]+\) CA [A-Za-z0-9][A-Za-z0-9@._+-]* [A-Za-z0-9+/=:._-]+)?"#,
+    r#"(?:, signature count = [0-9]+)?"#,
+    r#"(?:, client user "[^"\n]*", client host "[^"\n]*")?)?[ \t]*$"#,
+);
+
 /// A syslog file: time, host, then sshd's own tag, which OpenSSH 9.8+ gives to the split
 /// processes `sshd-session` and `sshd-auth`. The tag has to start the message: another
 /// daemon merely quoting sshd must not count.
 static SSHD: LazyLock<Regex> = LazyLock::new(|| {
-    rx(
-        r#"(?-u)^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^ ]*) [^ ]+ )?sshd(?:-session|-auth)?\[[0-9]+\]: Failed [^ ]+ for (?:invalid user )?.+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ ssh2[ \t]*$"#,
-    )
+    rx(&format!(
+        r#"(?-u)^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}[^ ]*) [^ ]+ )?sshd(?:-session|-auth)?\[[0-9]+\]: Failed [^ ]+ for (?:invalid user )?.* from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ {SSHD_FAILURE_TAIL}"#,
+    ))
 });
 static SSHD_JOURNAL: LazyLock<Regex> = LazyLock::new(|| {
-    rx(
-        r#"(?-u)^Failed [^ ]+ for (?:invalid user )?.+? from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ ssh2[ \t]*$"#,
-    )
+    rx(&format!(
+        r#"(?-u)^Failed [^ ]+ for (?:invalid user )?.* from (?P<ip>[0-9A-Fa-f.:]+) port [0-9]+ {SSHD_FAILURE_TAIL}"#,
+    ))
 });
 /// The pre-authentication lines `sshd_scan` counts. A file line must start with sshd's own
 /// syslog tag; a journal `MESSAGE` is the bare message. Both are anchored: another daemon
@@ -231,6 +248,12 @@ static ACCESS_TIME: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ERROR_TIME: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?-u)^([0-9]{4})/([0-9]{2})/([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ")
+});
+/// ISO 8601 with an optional fraction and zone, as some sshd file transports write it.
+static ISO_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r"(?-u)^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:Z|([+-])([0-9]{2}):?([0-9]{2}))?(?:[ \t]|$)",
+    )
 });
 static SYSLOG_TIME: LazyLock<Regex> =
     LazyLock::new(|| rx(r"(?-u)^([A-Z][a-z]{2}) +([0-9]{1,2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) "));
@@ -337,7 +360,9 @@ impl Matcher {
     /// When a sample line was written, as far as the preset's log format tells.
     pub fn sample_time(&self, line: &[u8]) -> Option<Ms> {
         match &self.kind {
-            Kind::Sshd { .. } => journal_time(line).or_else(|| syslog_time(line)),
+            Kind::Sshd { .. } => journal_time(line)
+                .or_else(|| iso_time(line))
+                .or_else(|| syslog_time(line)),
             Kind::NginxAccess(_) => access_time(line),
             Kind::NginxLimitReq => error_time(line),
             Kind::Caddy(_) => caddy_time(line),
@@ -550,6 +575,46 @@ fn error_time(line: &[u8]) -> Option<Ms> {
     )
 }
 
+/// `YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH:MM]`, the date form some SSH transports write.
+fn iso_time(line: &[u8]) -> Option<Ms> {
+    let caps = ISO_TIME.captures(line)?;
+    let zone = match caps.get(8) {
+        Some(_) => offset(&caps, 8, 9, 10)?,
+        // `Z` or no zone at all: UTC.
+        None => 0,
+    };
+    let base = stamp(
+        i64::try_from(number(&caps, 1)?).ok()?,
+        u32::try_from(number(&caps, 2)?).ok()?,
+        number(&caps, 3)?,
+        number(&caps, 4)?,
+        number(&caps, 5)?,
+        number(&caps, 6)?,
+        zone,
+    )?;
+    // Keep milliseconds: the window compares exact times, and dropping the fraction can move
+    // a hit across the window edge (12:00:00.900 and 12:01:00.100 are 59.2s apart).
+    Some(base + fraction_ms(&caps))
+}
+
+/// The fraction of a second, in milliseconds; more than three digits are truncated.
+fn fraction_ms(caps: &regex::bytes::Captures<'_>) -> Ms {
+    let Some(digits) = caps.get(7) else {
+        return 0;
+    };
+    std::str::from_utf8(digits.as_bytes())
+        .ok()
+        .and_then(|text| {
+            let kept = &text[..text.len().min(3)];
+            let mut padded = kept.to_string();
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            padded.parse::<Ms>().ok()
+        })
+        .unwrap_or(0)
+}
+
 /// Syslog files carry no year: take the one that does not put the line in the future.
 fn syslog_time(line: &[u8]) -> Option<Ms> {
     let caps = SYSLOG_TIME.captures(line)?;
@@ -625,6 +690,40 @@ mod tests {
         assert_eq!(
             hit(journal.scan(b"Failed password for invalid user x from 6.6.6.6 port 1 ssh2 from 203.0.113.5 port 5555 ssh2")),
             Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        // OpenSSH names the key that failed after `ssh2`: the RSA fingerprint line is the
+        // one a publickey-only host writes, and it must count like any other failure.
+        for line in [
+            "Failed publickey for root from 203.0.113.5 port 5555 ssh2: RSA SHA256:h7iyTLgacqkNUPJ2q64taoEVbGTCHUq1SMAbfzogiTQ",
+            "Failed publickey for invalid user admin from 203.0.113.5 port 5555 ssh2: ED25519 SHA256:abc",
+            "Failed publickey for root from 203.0.113.5 port 5555 ssh2: RSA-CERT SHA256:abc ID bob (serial 1) CA RSA SHA256:def",
+            // The key's own record can be followed by the authenticator's or hostbased's.
+            "Failed publickey for root from 203.0.113.5 port 5555 ssh2: RSA SHA256:abc, signature count = 3",
+            "Failed hostbased for root from 203.0.113.5 port 5555 ssh2: RSA SHA256:abc, client user \"x\", client host \"y\"",
+        ] {
+            let line = line.as_bytes();
+            assert_eq!(
+                hit(journal.scan(line)),
+                Some((ip("203.0.113.5").unwrap(), 1)),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+            let file_line =
+                format!("Dec 05 01:44:42 host sshd-session[1]: {}", String::from_utf8_lossy(line));
+            assert_eq!(
+                hit(Matcher::sshd(false, false).scan(file_line.as_bytes())),
+                Some((ip("203.0.113.5").unwrap(), 1)),
+                "{file_line}"
+            );
+        }
+        // A forged tail does not change which address the real suffix names.
+        assert_eq!(
+            hit(journal.scan(b"Failed publickey for x from 6.6.6.6 port 1 ssh2: RSA SHA256:t from 203.0.113.5 port 5555 ssh2")),
+            Some((ip("203.0.113.5").unwrap(), 1))
+        );
+        assert_eq!(
+            journal.scan(b"Failed password for root from 203.0.113.5 port 5555 ssh2 trailing"),
+            Scan::Miss
         );
         // The opt-in pre-authentication lines: a host without password auth still counts.
         let scan = Matcher::sshd(true, true);
@@ -703,6 +802,28 @@ mod tests {
                 .unwrap()
                 .text(),
             "2001:db8:1:2:3:4:5:6/128"
+        );
+        // A prefix that ends inside a byte: the kept bits of that byte survive the mask.
+        assert_eq!(
+            Key::fold(ip("2001:db8:0:0:8000::1").unwrap(), 65)
+                .unwrap()
+                .text(),
+            "2001:db8:0:0:8000::/65"
+        );
+        assert_eq!(
+            Key::fold(ip("2001:db8:0:0:7fff::1").unwrap(), 65)
+                .unwrap()
+                .text(),
+            "2001:db8::/65"
+        );
+        // Two addresses of one /64 land in different /65s: they must not merge.
+        assert_ne!(
+            Key::fold(ip("2001:db8:0:0:8000::1").unwrap(), 65),
+            Key::fold(ip("2001:db8:0:0:7fff::1").unwrap(), 65)
+        );
+        assert_eq!(
+            Key::fold(ip("2001:db8::1").unwrap(), 100).unwrap().text(),
+            "2001:db8::/100"
         );
         for never in [
             "0.0.0.0",
@@ -949,6 +1070,27 @@ mod tests {
         assert!(sshd
             .sample_time(b"Dec  5 01:00:02 host sshd[1]: x")
             .is_some_and(|at| at > 1_700_000_000_000));
+        // ISO 8601 file timestamps, with a fraction and a zone, keep their event interval.
+        let early = sshd
+            .sample_time(b"2026-12-05T01:44:42.123456+00:00 host sshd-auth[9]: x")
+            .unwrap();
+        assert_eq!(early, T0 + HOUR + 44 * 60_000 + 42_000 + 123);
+        let zoned = sshd
+            .sample_time(b"2026-12-05T01:44:42+0530 host sshd[1]: x")
+            .unwrap();
+        assert_eq!(early - 123 - zoned, 5 * HOUR + 30 * 60_000);
+        let later = sshd
+            .sample_time(b"2026-12-05T01:59:42+00:00 host sshd[1]: x")
+            .unwrap();
+        assert_eq!(later - (early - 123), 15 * 60_000);
+        // 00:00.900 and 01:00.100 are 59.6s apart, not a whole minute.
+        let point_nine = sshd
+            .sample_time(b"2026-12-05T00:00:00.900 host sshd[1]: x")
+            .unwrap();
+        let one_point_one = sshd
+            .sample_time(b"2026-12-05T00:01:00.100 host sshd[1]: x")
+            .unwrap();
+        assert_eq!(one_point_one - point_nine, 59_200);
         let access = Matcher::nginx_access(web(Address::RemoteIp, &[], &[]));
         assert_eq!(
             access.sample_time(

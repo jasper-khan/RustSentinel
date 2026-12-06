@@ -168,7 +168,12 @@ check "status shows the element the kernel still holds" status_says "$A is still
 rm "$REFUSES"
 if wait_for 'test "$(elem_left s4_all '"$A"')" = absent' 8; then pass "once nft works again the reconcile deletes the leftover element"; else fail "the leftover element stayed"; fi
 check "$A is reachable after both sides converged" ssh_try "nosuch@$SUT4"
-check "nothing differs any more" status_says "0 difference(s) between state and kernel"
+rb status >"$WORK/status-4.txt" 2>&1
+if grep -q "0 difference(s) between state and kernel" "$WORK/status-4.txt"; then
+    pass "nothing differs any more"
+else
+    fail "nothing differs any more"; cat "$WORK/status-4.txt"
+fi
 
 echo "== 5. restart recovery and the back-off =="
 rb_stop
@@ -234,6 +239,37 @@ grep "Failed password for invalid user nosuch from $F " "$WORK/auth.log" >"$SAMP
 runuser -u user -- "$BIN" test -c "$CFG" --jail sshd "$SAMPLE" >"$WORK/test.out" 2>&1
 check "rustsentinel test needs no root and reports the ban the daemon raised" bash -c 'grep -q "would ban 1 time(s), 1 address(es)" "$1" && grep -q "hit(s) from 1 address" "$1" && grep -q "  *$2 " "$1"' _ "$WORK/test.out" "$F"
 check "the time stamps of the sample were read" bash -c '! grep -q "carry no time stamp" "$1"' _ "$WORK/test.out"
+
+echo "== 8. ISO 8601 file timestamps keep the event interval online and offline =="
+rb_stop
+write_cfg "$WORK/iso.toml" 60s "log = \"$WORK/iso.log\""
+sed -i 's/^window = "10m"$/window = "1m"/; s/^threshold = 3$/threshold = 2/' "$WORK/iso.toml"
+CFG="$WORK/iso.toml"
+: >"$WORK/iso.log"
+rb_start || { fail "restart with the ISO file source failed"; stage_done stage1; exit 1; }
+ISO_IP=10.200.99.31
+sleep 0.5
+printf '%s\n' \
+    "2026-12-05T01:00:00.000000+00:00 sut sshd-session[1]: Failed password for invalid user iso from $ISO_IP port 1 ssh2" \
+    "2026-12-05T01:15:00.000000+00:00 sut sshd-session[1]: Failed password for invalid user iso from $ISO_IP port 2 ssh2" >"$WORK/iso.log"
+sleep 2.5
+check "two ISO failures 15 minutes apart do not ban" status_lacks "$ISO_IP"
+runuser -u user -- "$BIN" test -c "$CFG" --jail sshd "$WORK/iso.log" >"$WORK/iso-test.out" 2>&1
+check "the offline replay reads the ISO timestamps" bash -c 'grep -q "would ban 0 time(s)" "$1" && ! grep -q "carry no time stamp" "$1"' _ "$WORK/iso-test.out"
+# 59.2s apart is inside the one-minute window even though the seconds differ by 60.
+ISO_FRAC=10.200.99.32
+: >"$WORK/iso.log"
+sleep 0.5
+printf '%s\n' \
+    "2026-12-05T01:00:00.900000+00:00 sut sshd-session[1]: Failed password for invalid user iso from $ISO_FRAC port 1 ssh2" \
+    "2026-12-05T01:01:00.100000+00:00 sut sshd-session[1]: Failed password for invalid user iso from $ISO_FRAC port 2 ssh2" >"$WORK/iso.log"
+if wait_for 'test "$(elem_left s4_all '"$ISO_FRAC"')" != absent' 6; then
+    pass "two ISO failures 59.2s apart ban inside the one-minute window"
+else
+    fail "the fraction of the ISO timestamp was dropped, so the pair missed the window"
+fi
+runuser -u user -- "$BIN" test -c "$CFG" --jail sshd "$WORK/iso.log" >"$WORK/iso-frac.out" 2>&1
+check "the offline replay keeps the ISO fraction and bans too" bash -c 'grep -q "would ban 1 time(s)" "$1"' _ "$WORK/iso-frac.out"
 
 echo "== teardown =="
 rb_stop

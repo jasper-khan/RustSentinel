@@ -75,6 +75,9 @@ pub enum Kernel {
     Present(TableView),
 }
 
+/// The chain's policy, which decides what happens to packets no rule matched.
+const POLICY: &str = "accept";
+
 /// `(type, flags)` as declared to nft; `None` for a set that is not ours.
 pub fn set_spec(name: &str) -> Option<(&'static str, &'static [&'static str])> {
     match name {
@@ -105,7 +108,7 @@ fn declare_set(name: &str) -> String {
 }
 
 fn declare_chain() -> String {
-    format!("add chain {FAMILY} {TABLE} {CHAIN} {{ type filter hook prerouting priority {PRIORITY}; policy accept; }}")
+    format!("add chain {FAMILY} {TABLE} {CHAIN} {{ type filter hook prerouting priority {PRIORITY}; policy {POLICY}; }}")
 }
 
 /// The chain's rules, in order: the machine itself and the whitelist return before any drop.
@@ -135,68 +138,124 @@ pub fn rules(scopes: &[Scope]) -> Vec<String> {
     rules
 }
 
-/// What each rule of `rules()` must read back as: the TCP ports it narrows to, the set it
-/// tests, and how it ends.
-type RuleSignature = (Vec<u64>, Option<String>, String);
+/// What one `match` of a generated rule must read back as: where it looks (`meta` key or
+/// `payload` protocol and field), how it compares, and what it compares against.
+type RuleMatch = (String, String, String, String, String);
+
+/// A rule as its matches in order, and how it ends. Everything that decides whether a
+/// packet matches or not has to be in here: a changed protocol, field, operator or default
+/// policy is a changed firewall, even when the ports and the set name still look right.
+type RuleSignature = (Vec<RuleMatch>, String);
 
 fn rule_signatures(scopes: &[Scope]) -> Vec<RuleSignature> {
+    let eq = |where_: &str, name: &str, field: &str, right: &str| {
+        (
+            where_.to_string(),
+            name.to_string(),
+            field.to_string(),
+            "==".to_string(),
+            right.to_string(),
+        )
+    };
     let mut signatures = vec![
-        (Vec::new(), None, "return".to_string()),
-        (Vec::new(), Some(ALLOW_V4.to_string()), "return".to_string()),
-        (Vec::new(), Some(ALLOW_V6.to_string()), "return".to_string()),
+        (vec![eq("meta", "iifname", "", "lo")], "return".to_string()),
+        (
+            vec![eq("payload", "ip", "saddr", "@allow_v4")],
+            "return".to_string(),
+        ),
+        (
+            vec![eq("payload", "ip6", "saddr", "@allow_v6")],
+            "return".to_string(),
+        ),
     ];
     for scope in scopes {
-        let ports: Vec<u64> = match scope {
-            Scope::All => Vec::new(),
-            Scope::Tcp(ports) => ports.iter().copied().map(u64::from).collect(),
+        let ports: String = match scope {
+            Scope::All => String::new(),
+            Scope::Tcp(ports) => ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
         };
         let (v4, v6) = scope.set_names();
-        signatures.push((ports.clone(), Some(v4), "drop".to_string()));
-        signatures.push((ports, Some(v6), "drop".to_string()));
+        let mut v4_rule = Vec::new();
+        let mut v6_rule = Vec::new();
+        if !ports.is_empty() {
+            v4_rule.push(eq("payload", "tcp", "dport", &ports));
+            v6_rule.push(eq("payload", "tcp", "dport", &ports));
+        }
+        v4_rule.push(eq("payload", "ip", "saddr", &format!("@{v4}")));
+        v6_rule.push(eq("payload", "ip6", "saddr", &format!("@{v6}")));
+        signatures.push((v4_rule, "drop".to_string()));
+        signatures.push((v6_rule, "drop".to_string()));
     }
     signatures
 }
 
 /// The ports a `dport` match compares against. nft prints a single port as a number,
-/// several as `{"set": [80, 443]}`; both spell the same rule.
+/// several as `{"set": [80, 443]}`; both spell the same rule. Every element has to be a
+/// port: a range (`{"range": [8080, 8090]}`) matches more than the configuration names.
 fn dport_value(value: &Value) -> Option<Vec<u64>> {
-    let mut ports: Vec<u64> = match value {
-        Value::Array(items) => items.iter().filter_map(Value::as_u64).collect(),
-        Value::Object(map) => map
-            .get("set")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter_map(Value::as_u64)
-            .collect(),
+    let items = match value {
+        Value::Array(items) => items,
+        Value::Object(map) => map.get("set")?.as_array()?,
         single => return single.as_u64().map(|port| vec![port]),
     };
+    let mut ports: Vec<u64> = items.iter().map(Value::as_u64).collect::<Option<_>>()?;
     ports.sort_unstable();
     Some(ports)
 }
 
+fn rule_match(expr: &Value) -> Option<RuleMatch> {
+    let matched = &expr["match"];
+    let left = &matched["left"];
+    let (where_, name, field) = match left.get("meta") {
+        Some(meta) => (
+            "meta".to_string(),
+            meta["key"].as_str()?.to_string(),
+            String::new(),
+        ),
+        None => (
+            "payload".to_string(),
+            left["payload"]["protocol"].as_str()?.to_string(),
+            left["payload"]["field"].as_str()?.to_string(),
+        ),
+    };
+    let right = match &matched["right"] {
+        Value::String(text) => text.clone(),
+        value => {
+            let ports = dport_value(value)?;
+            ports
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    };
+    Some((
+        where_,
+        name,
+        field,
+        matched["op"].as_str()?.to_string(),
+        right,
+    ))
+}
+
 fn rule_signature(rule: &Value) -> Option<RuleSignature> {
-    let mut ports = Vec::new();
-    let mut set = None;
+    let mut matches = Vec::new();
     let mut verdict = None;
     for expr in rule["expr"].as_array()? {
-        let (verdict_key, value) = expr.as_object()?.iter().next()?;
-        verdict = Some(verdict_key.clone());
-        let matched = if verdict_key == "match" {
-            value
-        } else {
-            &value["match"]
-        };
-        if matched["left"]["payload"]["field"] == "dport" {
-            ports = dport_value(&matched["right"]).unwrap_or_default();
-        }
-        if let Some(name) = matched["right"]
-            .as_str()
-            .and_then(|right| right.strip_prefix('@'))
-        {
-            set = Some(name.to_string());
+        let (key, _) = expr.as_object()?.iter().next()?;
+        match key.as_str() {
+            "match" => matches.push(rule_match(expr)?),
+            // The only non-matching expression this code writes.
+            "counter" => {}
+            "return" | "drop" => verdict = Some(key.clone()),
+            // Anything else (`limit`, `log`, `queue`, ...) changes what the rule does.
+            _ => return None,
         }
     }
-    Some((ports, set, verdict?))
+    Some((matches, verdict?))
 }
 
 /// `addr` or `addr timeout 59s500ms`. Adding an element that exists renews it, and removes
@@ -566,7 +625,8 @@ pub fn parse_table(json: &[u8], scopes: &[Scope], now: Ms) -> Result<TableView, 
             view.chain = Some(
                 chain["type"] == "filter"
                     && chain["hook"] == "prerouting"
-                    && chain["prio"] == PRIORITY,
+                    && chain["prio"] == PRIORITY
+                    && chain["policy"] == POLICY,
             );
         }
         if let Some(rule) = item.get("rule").filter(|rule| rule["chain"] == CHAIN) {
@@ -913,6 +973,48 @@ mod tests {
         );
         // Rules of another layout are noticed, not assumed.
         assert!(!listed(&[Scope::All]).rules_ok);
+        // The chain's default policy decides what happens to packets no rule matched.
+        let dropped = LISTED.replace("\"policy\":\"accept\"", "\"policy\":\"drop\"");
+        assert_eq!(
+            parse_table(dropped.as_bytes(), &scopes, NOW).unwrap().chain,
+            Some(false)
+        );
+        // A changed operator or protocol is a changed rule, not ours.
+        let flipped = LISTED.replace(
+            r#""op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_all""#,
+            r#""op":"!=","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_all""#,
+        );
+        assert!(
+            !parse_table(flipped.as_bytes(), &scopes, NOW)
+                .unwrap()
+                .rules_ok
+        );
+        let udp = LISTED.replace(
+            r#""protocol":"tcp","field":"dport""#,
+            r#""protocol":"udp","field":"dport""#,
+        );
+        assert!(!parse_table(udp.as_bytes(), &scopes, NOW).unwrap().rules_ok);
+        // An expression this code never writes (a rate limit) changes what the rule does.
+        let limited = LISTED.replace(
+            r#"{"drop":null}"#,
+            r#"{"limit":{"rate":1,"per":"second"}},{"drop":null}"#,
+        );
+        assert!(
+            !parse_table(limited.as_bytes(), &scopes, NOW)
+                .unwrap()
+                .rules_ok
+        );
+        // A port range next to the expected port matches more traffic than the configuration
+        // names, even though the port the rule was generated for is still in the set.
+        let ranged = LISTED.replace(
+            r#""field":"dport"}},"right":8080"#,
+            r#""field":"dport"}},"right":{"set":[8080,{"range":[8081,8090]}]}"#,
+        );
+        assert!(
+            !parse_table(ranged.as_bytes(), &scopes, NOW)
+                .unwrap()
+                .rules_ok
+        );
     }
 
     #[test]
@@ -928,7 +1030,25 @@ mod tests {
         .unwrap();
         assert_eq!(
             rule_signature(&rule),
-            Some((vec![80, 443], Some("s4_80_443".into()), "drop".into()))
+            Some((
+                vec![
+                    (
+                        "payload".into(),
+                        "tcp".into(),
+                        "dport".into(),
+                        "==".into(),
+                        "80,443".into()
+                    ),
+                    (
+                        "payload".into(),
+                        "ip".into(),
+                        "saddr".into(),
+                        "==".into(),
+                        "@s4_80_443".into()
+                    ),
+                ],
+                "drop".into()
+            ))
         );
         let single: Value = serde_json::from_str(
             r#"{"expr":[{"match":{"left":{"payload":{"field":"dport"}},"right":8080}},{"drop":null}]}"#,
@@ -936,7 +1056,35 @@ mod tests {
         .unwrap();
         assert_eq!(
             rule_signature(&single),
-            Some((vec![8080], None, "drop".into()))
+            None,
+            "a match without protocol or meta cannot be compared, so the rule is never ours"
+        );
+        // A range in the set matches more ports than the configuration names: never ours.
+        let ranged: Value = serde_json::from_str(
+            r#"{"expr":[
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":{"set":[80,{"range":[8080,8090]}]}}},
+                {"drop":null}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(rule_signature(&ranged), None);
+        // A different operator or protocol is a different rule, not the same one.
+        let with_ne = serde_json::from_str(
+            r#"{"expr":[{"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@s4_all"}},{"drop":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule_signature(&with_ne),
+            Some((
+                vec![(
+                    "payload".into(),
+                    "ip".into(),
+                    "saddr".into(),
+                    "!=".into(),
+                    "@s4_all".into()
+                )],
+                "drop".into()
+            ))
         );
     }
 

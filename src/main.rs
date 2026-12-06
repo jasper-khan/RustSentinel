@@ -163,6 +163,7 @@ enum Msg {
         jail: Arc<str>,
         ip: IpAddr,
         weight: u32,
+        /// When the log line was written, not when it was read.
         at: Ms,
     },
     Note {
@@ -720,13 +721,18 @@ impl Engine {
         scopes
     }
 
-    /// Moves the kernel to what the state says. The state file goes first: if it cannot be
-    /// written the kernel is left alone; if nft then refuses, the difference stays visible
-    /// until a reconcile converges it.
-    fn commit(&mut self, trigger: &str) -> Result<(), String> {
-        let now = now_ms();
-        if !self.persisted {
-            if let Err(e) = self.state.save(&self.state_path) {
+    /// Writes the state file when memory holds changes. The kernel never moves ahead of the
+    /// disk: a ban that cannot be saved must not exist anywhere, or a restart would lose it.
+    fn persist(&mut self, trigger: &str) -> Result<(), String> {
+        if self.persisted {
+            return Ok(());
+        }
+        match self.state.save(&self.state_path) {
+            Ok(()) => {
+                self.persisted = true;
+                Ok(())
+            }
+            Err(e) => {
                 self.retry_later();
                 audit!(
                     "error",
@@ -734,12 +740,37 @@ impl Engine {
                     "trigger" = trigger,
                     "error" = &e
                 );
-                return Err(format!(
+                Err(format!(
                     "state file not saved ({e}); the kernel was left untouched"
-                ));
+                ))
             }
-            self.persisted = true;
         }
+    }
+
+    /// The scopes a commit must look at: the live ones, plus any set the kernel still holds
+    /// elements in. A scope the last unban just emptied is no longer in use, but its kernel
+    /// set is, and the commit has to lift those elements.
+    fn commit_scopes(&self) -> Vec<Scope> {
+        let mut scopes = self.scopes();
+        if let Some(believed) = &self.believed {
+            scopes.extend(
+                believed
+                    .keys()
+                    .filter_map(|name| Scope::from_set_name(name)),
+            );
+        }
+        scopes.sort_by_key(|a| a.set_names());
+        scopes.dedup_by(|a, b| a.set_names() == b.set_names());
+        scopes
+    }
+
+    /// Moves the kernel to what the state says. The state file goes first: if it cannot be
+    /// written the kernel is left alone; if nft then refuses, the difference stays visible
+    /// until a reconcile converges it.
+    fn commit(&mut self, trigger: &str) -> Result<(), String> {
+        let now = now_ms();
+        self.writable()?;
+        self.persist(trigger)?;
         // A scope whose sets were never read back (a jail that just started to enforce)
         // needs the structure first: the reconcile creates it and converges the elements.
         if self
@@ -753,7 +784,8 @@ impl Engine {
         let Some(believed) = &self.believed else {
             return Err("the kernel could not be read, nothing was sent to nft".into());
         };
-        let script = element_script_for(believed, &self.scopes(), &desired, now);
+        let scopes = self.commit_scopes();
+        let script = element_script_for(believed, &scopes, &desired, now);
         if !script.is_empty() {
             if let Err(e) = self.fw.apply(&script) {
                 audit!("error", "nft_failed", "trigger" = trigger, "error" = &e);
@@ -766,7 +798,7 @@ impl Engine {
                 return Err(format!("state saved, but nft did not apply it ({e}); `rustsentinel status` shows the difference and the next reconcile converges"));
             }
         }
-        self.believed = Some(by_name(&self.scopes(), &desired));
+        self.believed = Some(by_name(&scopes, &desired));
         if self.state.dirty_kernel {
             self.state.dirty_kernel = false;
             self.persisted = false;
@@ -800,6 +832,10 @@ impl Engine {
     /// differs: a missing table, set, chain or rule layout, and elements either way. An
     /// unreadable kernel is reported and left alone.
     fn reconcile(&mut self) -> Result<(), String> {
+        // Same precondition as commit: the kernel may only hold what the disk holds, or a
+        // state write failure would put bans in the kernel that a restart forgets.
+        self.writable()?;
+        self.persist("reconcile")?;
         let (now, scopes) = (now_ms(), self.scopes());
         let (allow, desired) = (self.cfg.allow_elements(), self.state.desired());
         let Some(kernel) = read_kernel(&self.fw, &scopes) else {
@@ -933,13 +969,16 @@ impl Engine {
         }
         let strikes = self.state.recidivist_strikes(&key, &name) + 1;
         let ban_time = jail.ban_time(strikes);
-        let until = at.saturating_add(ban_time);
+        // The window counted the event's own time, but the ban starts now: a backlog that is
+        // read minutes late must not hand out bans that were over before they were written.
+        let start = now_ms();
+        let until = start.saturating_add(ban_time);
         match self.state.ban(
             key,
             &name,
             &jail.scope.id(),
             Some(until),
-            at,
+            start,
             self.cfg.max_bans,
         ) {
             Ok((ban, evicted)) => {
@@ -1122,7 +1161,15 @@ impl Engine {
         if !unreadable.is_empty() {
             return Err(unreadable.join("\n"));
         }
-        let tx = self.tx.clone().ok_or("this rustsentinel does not follow logs")?;
+        let tx = self
+            .tx
+            .clone()
+            .ok_or("this rustsentinel does not follow logs")?;
+        // The same gate as commit: a pending ban that the disk never took stays out of the
+        // kernel, reload or not. A damaged state already pauses every kernel write.
+        if self.degraded.is_none() {
+            self.persist("reload")?;
+        }
         // Start every new source first: a refused source has to leave the old
         // configuration (and its kernel state) exactly as it was.
         let mut started = Vec::new();
@@ -1514,6 +1561,13 @@ mod tests {
         engine.on_hit("sshd", ip.parse().unwrap(), 1, at);
     }
 
+    /// A ban starts when it is raised, not when the log line was written, so the test reads
+    /// the time it lasts out of the ban itself rather than off the sample's clock.
+    fn ban_lasts(engine: &Engine) -> Ms {
+        let ban = engine.state.bans().next().unwrap();
+        ban.expires_at.unwrap() - ban.created_at
+    }
+
     #[test]
     fn hits_ban_at_the_threshold_and_a_repeat_offence_lasts_longer() {
         let mut engine = engine(SSHD);
@@ -1523,23 +1577,23 @@ mod tests {
         let key = Key::parse("203.0.113.5").unwrap();
         let ban = engine.state.get(&key, "sshd").unwrap().clone();
         assert_eq!((ban.strikes, ban.set.as_str()), (1, "all"));
-        assert_eq!(ban.expires_at, Some(23_000));
+        assert_eq!(ban_lasts(&engine), 20_000);
         // Hits while banned change nothing, and a whitelisted address is never tracked.
         hit(&mut engine, "203.0.113.5", 4_000);
         hit(&mut engine, "192.0.2.9", 4_000);
         assert_eq!(engine.state.len(), 1);
-        assert_eq!(engine.state.bans().next().unwrap().expires_at, Some(23_000));
+        assert_eq!(ban_lasts(&engine), 20_000);
         // The second offence doubles, the third quadruples.
         engine.state.unban(&key, None, 5_000);
         for at in [6_000, 7_000, 8_000] {
             hit(&mut engine, "203.0.113.5", at);
         }
-        assert_eq!(engine.state.bans().next().unwrap().expires_at, Some(48_000));
+        assert_eq!(ban_lasts(&engine), 40_000);
         engine.state.unban(&key, None, 9_000);
         for at in [10_000, 11_000, 12_000] {
             hit(&mut engine, "203.0.113.5", at);
         }
-        assert_eq!(engine.state.bans().next().unwrap().expires_at, Some(92_000));
+        assert_eq!(ban_lasts(&engine), 80_000);
     }
 
     #[test]
@@ -1574,6 +1628,9 @@ mod tests {
             .unwrap_err()
             .contains("damaged"));
         assert!(engine.commit("flush").is_err());
+        // The shutdown path takes the same gate: the kernel keeps its rules.
+        assert!(engine.commit("shutdown").is_err());
+        assert!(engine.reconcile().is_err());
     }
 
     #[test]
@@ -1584,5 +1641,137 @@ mod tests {
         assert!(engine.state.is_empty());
         assert!(engine.persisted);
         assert!(engine.flush_due.is_none());
+    }
+
+    /// A directory for this test; it removes its own files one by one.
+    fn scratch(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rustsentinel-test-{tag}-{nonce}"));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// An `nft` that records every script it is given and reports an empty table.
+    fn recording_nft(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("nft");
+        let calls = dir.join("calls.log");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-f\" ]; then cat >> {}; echo >> {}; exit 0; fi\necho '{{\"nftables\":[]}}'\n",
+                calls.display(),
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn scratch_engine(dir: &Path, state: PathBuf, nft: PathBuf) -> Engine {
+        // A readable configuration (a journal unit needs no file) and a queue make a reload
+        // run far enough to reach the gate.
+        let text = SSHD.replace("log = \"/var/log/auth.log\"", "journal = \"ssh.service\"");
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, &text).unwrap();
+        let (tx, _rx) = sync_channel(1);
+        Engine::new(
+            Config::parse(&text).unwrap(),
+            config_path,
+            state,
+            Firewall::new(nft),
+            State::default(),
+            None,
+            Some(tx),
+        )
+    }
+
+    fn calls(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_kernel_never_moves_ahead_of_a_state_that_could_not_be_written() {
+        let dir = scratch("ahead-of-disk");
+        let nft = recording_nft(&dir);
+        let mut engine = scratch_engine(&dir, dir.join("missing-dir/state.json"), nft.clone());
+        for at in [1_000, 2_000, 3_000] {
+            hit(&mut engine, "203.0.113.5", at);
+        }
+        assert!(!engine.persisted);
+        for trigger in ["flush", "reconcile", "reload", "shutdown"] {
+            let err = match trigger {
+                "reconcile" => engine.reconcile().unwrap_err(),
+                "reload" => engine.reload().unwrap_err(),
+                _ => engine.commit(trigger).unwrap_err(),
+            };
+            assert!(err.contains("state file not saved"), "{trigger}: {err}");
+            assert_eq!(calls(&dir), "", "{trigger} reached nft");
+        }
+        assert!(
+            engine.state.bans().next().is_some(),
+            "the ban stays in memory for a retry"
+        );
+        std::fs::remove_file(dir.join("config.toml")).unwrap();
+        std::fs::remove_file(&nft).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_state_reaches_the_kernel() {
+        let dir = scratch("saved-state");
+        let nft = recording_nft(&dir);
+        let mut engine = scratch_engine(&dir, dir.join("state.json"), nft.clone());
+        for at in [1_000, 2_000, 3_000] {
+            hit(&mut engine, "203.0.113.5", at);
+        }
+        engine.commit("flush").unwrap();
+        let calls = calls(&dir);
+        assert!(
+            calls.contains("add element inet rustsentinel s4_all { 203.0.113.5 "),
+            "{calls}"
+        );
+        assert!(std::fs::read_to_string(dir.join("state.json"))
+            .unwrap()
+            .contains("203.0.113.5"));
+        std::fs::remove_file(&nft).unwrap();
+        std::fs::remove_file(dir.join("state.json")).unwrap();
+        std::fs::remove_file(dir.join("config.toml")).unwrap();
+        std::fs::remove_file(dir.join("calls.log")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_commit_still_looks_at_a_scope_the_state_just_emptied() {
+        let mut engine = engine(SSHD);
+        let web = Scope::ports(vec![8080]).unwrap();
+        let mut believed = Believed::new();
+        let (v4, v6) = web.set_names();
+        believed.insert(v4, Default::default());
+        believed.insert(v6, Default::default());
+        lets_believe(&mut engine, believed);
+        assert!(engine.commit_scopes().contains(&web));
+        assert!(engine.commit_scopes().contains(&Scope::All));
+    }
+
+    /// Gives the engine a believed kernel view without running nft.
+    fn lets_believe(engine: &mut Engine, believed: Believed) {
+        engine.believed = Some(believed);
+    }
+
+    #[test]
+    fn a_ban_starts_when_it_is_raised_not_when_the_line_was_written() {
+        let mut engine = engine(SSHD);
+        for at in [1_000, 2_000, 3_000] {
+            hit(&mut engine, "203.0.113.5", at);
+        }
+        let ban = engine.state.bans().next().unwrap();
+        assert_eq!(ban.created_at, now_ms());
+        assert!(ban.expires_at.unwrap() > ban.created_at);
+        assert_eq!(ban.expires_at.unwrap() - ban.created_at, 20_000);
     }
 }

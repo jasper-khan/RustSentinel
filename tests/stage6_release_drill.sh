@@ -12,7 +12,7 @@ H="$ROOT/tests/netns_harness.sh"
 eval "$($H env)"
 eval "$($H lib)"
 RELEASE_DIR="${RELEASE_DIR:-$RUSTSENTINEL_WORK/release}"
-OLD_VERSION=0.1.0 NEW_VERSION=1.0.0
+OLD_VERSION=1.0.0 NEW_VERSION=1.0.1
 TARGET=x86_64-unknown-linux-gnu
 OLD_TGZ="$RELEASE_DIR/rustsentinel-$OLD_VERSION-$TARGET.tar.gz"
 NEW_TGZ="$RELEASE_DIR/rustsentinel-$NEW_VERSION-$TARGET.tar.gz"
@@ -150,13 +150,13 @@ OLD_PKG="$WORK/pkg/rustsentinel-$OLD_VERSION-$TARGET"
 NEW_PKG="$WORK/pkg/rustsentinel-$NEW_VERSION-$TARGET"
 check "the old archive carries its binary, unit, example and docs" bash -c 'test -x "$1/rustsentinel" -a -f "$1/rustsentinel.service" -a -f "$1/example.toml" -a -f "$1/README.md" -a -f "$1/CHANGELOG.md"' _ "$OLD_PKG"
 check "the new archive carries its binary, unit, example and docs" bash -c 'test -x "$1/rustsentinel" -a -f "$1/rustsentinel.service" -a -f "$1/example.toml" -a -f "$1/README.md" -a -f "$1/CHANGELOG.md"' _ "$NEW_PKG"
-check "the old binary reports 0.1.0" bash -c 'test "$("$1" --version)" = "rustsentinel 0.1.0"' _ "$OLD_PKG/rustsentinel"
-check "the new binary reports 1.0.0" bash -c 'test "$("$1" --version)" = "rustsentinel 1.0.0"' _ "$NEW_PKG/rustsentinel"
-check "the new CHANGELOG names 1.0.0" grep -q "## 1.0.0" "$NEW_PKG/CHANGELOG.md"
+check "the old binary reports 1.0.0" bash -c 'test "$("$1" --version)" = "rustsentinel 1.0.0"' _ "$OLD_PKG/rustsentinel"
+check "the new binary reports 1.0.1" bash -c 'test "$("$1" --version)" = "rustsentinel 1.0.1"' _ "$NEW_PKG/rustsentinel"
+check "the new CHANGELOG names 1.0.1" grep -q "## 1.0.1" "$NEW_PKG/CHANGELOG.md"
 pass "old $OLD_VERSION sha256=$OLD_SHA"
 pass "new $NEW_VERSION sha256=$NEW_SHA"
 
-echo "== 2. first install from the 0.1.0 package only =="
+echo "== 2. first install from the 1.0.0 package only =="
 sshd_prepare
 sshd_start || { fail "the test sshd did not start"; stage_done stage6; exit 1; }
 for ip in 10.200.99.3 10.200.99.4 10.200.99.5 10.200.99.6; do atk_addr "$ip"; done
@@ -194,7 +194,7 @@ usermod -aG systemd-journal rustsentinel
 install_binary_and_unit "$OLD_PKG"
 install -d -m 0755 /etc/rustsentinel
 write_config ""
-pass "the 0.1.0 package is installed by the README sequence"
+pass "the 1.0.0 package is installed by the README sequence"
 
 if "$RUSTSENTINEL" check -c "$CONFIG" >"$WORK/check.out" 2>&1; then pass "check accepts the SSH + web configuration"; else fail "check refused a valid configuration"; cat "$WORK/check.out"; fi
 check "the web jail without a mode is report_only" grep -q "jail web: enabled preset=nginx_access .* mode=report_only ports=tcp:8080" "$WORK/check.out"
@@ -245,7 +245,7 @@ check "the error names the line" grep -q "line" "$WORK/bad.out"
 cp "$WORK/good.toml" "$CONFIG"
 "$RUSTSENTINEL" check -c "$CONFIG" >/dev/null || fail "the restored configuration does not validate"
 
-echo "== 3. upgrade 0.1.0 -> 1.0.0 with local config and live bans =="
+echo "== 3. upgrade 1.0.0 -> 1.0.1 with local config and live bans =="
 sed -i 's/^ban_time = "60s"$/ban_time = "90s"/' "$CONFIG"     # the local site change
 printf '# local site change\n' >>"$CONFIG"
 CONFIG_SHA=$(sha256sum "$CONFIG" | cut -d' ' -f1)
@@ -261,7 +261,7 @@ install_binary_and_unit "$NEW_PKG"
 check "the new package's check accepts the local configuration" "$RUSTSENTINEL" check -c "$CONFIG"
 systemctl start rustsentinel || fail "the upgraded service did not start"
 wait_service || fail "the upgraded service did not become active"
-check "the installed binary now reports 1.0.0" bash -c 'test "$("$1" --version)" = "rustsentinel 1.0.0"' _ "$RUSTSENTINEL"
+check "the installed binary now reports 1.0.1" bash -c 'test "$("$1" --version)" = "rustsentinel 1.0.1"' _ "$RUSTSENTINEL"
 check "the local configuration was not overwritten" test "$(sha256sum "$CONFIG" | cut -d' ' -f1)" = "$CONFIG_SHA"
 check "the timed ban kept its original end" bash -c '(($1 - $2 <= 1000)) && (($1 >= $2))' _ "$(ban_until_of 10.200.99.5 manual)" "$TIMED_UNTIL"
 check "the timed ban keeps its attribution" bash -c '"$1" status | grep -Eq "^$2 \| manual \| all \| strikes=[0-9]+ \| "' _ "$RUSTSENTINEL" 10.200.99.5
@@ -270,12 +270,12 @@ check "the upgraded service is still non-root with CAP_NET_ADMIN only" bash -c '
 check "the upgraded service accepts a reload" systemctl reload rustsentinel
 pass "upgrade: $OLD_VERSION ($OLD_SHA) -> $NEW_VERSION ($NEW_SHA), config sha $CONFIG_SHA"
 
-echo "== 4. rollback to 0.1.0 =="
+echo "== 4. rollback to 1.0.0 =="
 systemctl stop rustsentinel
 install_binary_and_unit "$OLD_PKG"
 systemctl start rustsentinel || fail "the rolled-back service did not start"
 wait_service || fail "the rolled-back service did not become active"
-check "the binary is back to 0.1.0" bash -c 'test "$("$1" --version)" = "rustsentinel 0.1.0"' _ "$RUSTSENTINEL"
+check "the binary is back to 1.0.0" bash -c 'test "$("$1" --version)" = "rustsentinel 1.0.0"' _ "$RUSTSENTINEL"
 check "the configuration is unchanged by the rollback" test "$(sha256sum "$CONFIG" | cut -d' ' -f1)" = "$CONFIG_SHA"
 check "the remaining timed ban is unchanged" bash -c '(($1 - $2 <= 1000)) && (($1 >= $2))' _ "$(ban_until_of 10.200.99.5 manual)" "$TIMED_UNTIL"
 check "the permanent ban survived the rollback" test "$(elem_left s4_all 10.200.99.6)" = permanent

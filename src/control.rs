@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Msg;
 
@@ -150,21 +150,66 @@ fn serve(stream: UnixStream, tx: &SyncSender<Msg>) {
             let _ = tx.send(Msg::Ctrl(request, reader.into_inner()));
         }
         Err(reason) => {
-            let _ = reader
-                .get_mut()
-                .write_all(format!("ERR {reason}\n").as_bytes());
+            let text = format!("ERR {reason}\n");
+            let _ = write_frame(reader.get_mut(), &text);
         }
     }
 }
 
-/// The engine answers with `OK` and optional lines, or `ERR` and the reason.
+/// How long the engine's thread may block writing one reply. A client that stopped reading
+/// must not hold up bans, sweeps or the next request.
+#[cfg(not(test))]
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const REPLY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Written after the body, with the body's byte length, so a reply cut short at the deadline
+/// cannot pass for a complete one.
+const REPLY_END: &str = "\u{1f}END\u{1f}";
+
+/// The engine answers with `OK` and optional lines, or `ERR` and the reason. The timeout is
+/// for the whole reply: a client that reads slowly must not keep the engine thread for longer.
 pub fn reply(mut stream: UnixStream, outcome: Result<String, String>) -> io::Result<()> {
     let text = match outcome {
         Ok(text) if text.is_empty() => "OK\n".to_string(),
         Ok(text) => format!("OK {text}\n"),
         Err(reason) => format!("ERR {reason}\n"),
     };
-    stream.write_all(text.as_bytes())
+    write_frame(&mut stream, &text)
+}
+
+/// Writes `text` and its trailer, giving up at one deadline for the whole reply. Non-blocking
+/// so the deadline is checked between writes: one blocking write can keep making progress for
+/// as long as a slow client keeps reading, and never time out.
+fn write_frame(stream: &mut UnixStream, text: &str) -> io::Result<()> {
+    let bytes = format!("{text}{REPLY_END} {}\n", text.len()).into_bytes();
+    stream.set_nonblocking(true)?;
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    let mut written = 0;
+    while written < bytes.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the client did not read the reply in time",
+            ));
+        }
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the client closed before the reply was written",
+                ))
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(left.min(Duration::from_millis(5)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The CLI's side: sends one line, reads the reply until the daemon closes the connection.
@@ -179,9 +224,29 @@ pub fn ask(socket: &Path, request: &Request) -> io::Result<Result<String, String
     stream.shutdown(std::net::Shutdown::Write)?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply)?;
-    Ok(match reply.strip_prefix("OK") {
+    decode(&reply)
+}
+
+/// Checks the reply's trailer, so a reply cut short at the daemon's deadline cannot pass for
+/// a complete one: reporting success then would hide a partial status.
+fn decode(reply: &str) -> io::Result<Result<String, String>> {
+    let truncated = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the daemon's reply is incomplete (it was cut off, or the daemon runs an older binary)",
+        )
+    };
+    let (body, trailer) = reply.rsplit_once(REPLY_END).ok_or_else(truncated)?;
+    let announced: usize = trailer
+        .strip_suffix('\n')
+        .and_then(|digits| digits.trim().parse().ok())
+        .ok_or_else(truncated)?;
+    if body.len() != announced {
+        return Err(truncated());
+    }
+    Ok(match body.strip_prefix("OK") {
         Some(text) => Ok(text.trim().to_string()),
-        None => Err(reply.trim_start_matches("ERR").trim().to_string()),
+        None => Err(body.trim_start_matches("ERR").trim().to_string()),
     })
 }
 
@@ -220,6 +285,74 @@ mod tests {
             "unban 1.2.3.4 --jail",
         ] {
             assert_eq!(Request::parse(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn a_reply_to_a_client_that_stopped_reading_gives_up() {
+        use std::time::Instant;
+        let (client, server) = UnixStream::pair().unwrap();
+        // Far more than the socket buffers hold: the write blocks until the timeout.
+        let started = Instant::now();
+        let err = reply(server, Ok("x".repeat(8 * 1024 * 1024))).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+        drop(client);
+    }
+
+    #[test]
+    fn a_slow_reader_cannot_stretch_the_reply_past_the_deadline() {
+        use std::time::Instant;
+        let (mut client, server) = UnixStream::pair().unwrap();
+        // The client makes progress, just far too slowly to finish 8 MiB before the deadline.
+        let reader = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                match client.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        let started = Instant::now();
+        let err = reply(server, Ok("x".repeat(8 * 1024 * 1024))).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_complete_reply_has_its_length_and_a_cut_one_is_not_a_success() {
+        // A reply written by the daemon carries its own length, so a complete one decodes.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || reply(server, Ok("a\nb".into())));
+        let mut full = String::new();
+        client.read_to_string(&mut full).unwrap();
+        assert!(worker.join().unwrap().is_ok());
+        assert_eq!(decode(&full).unwrap(), Ok("a\nb".to_string()));
+        // Cut short, or announcing more than it carried: never a success.
+        for text in [
+            "OK a\n",
+            "OK a\nb\n",
+            "OK a\nb\n\u{1f}END\u{1f} 99\n",
+            "OK a\nb\n\u{1f}END\u{1f}\n",
+        ] {
+            assert!(
+                matches!(decode(text), Err(e) if e.kind() == io::ErrorKind::InvalidData),
+                "{text:?}"
+            );
         }
     }
 

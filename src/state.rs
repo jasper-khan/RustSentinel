@@ -529,8 +529,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("rustsentinel-test-{tag}-{}-{nonce}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "rustsentinel-test-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
         fs::create_dir(&dir).unwrap();
         dir
     }
