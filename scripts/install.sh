@@ -8,7 +8,7 @@
 set -euo pipefail
 
 REPO="jasper-khan/RustSentinel"
-VERSION="1.1.1"
+VERSION="1.1.2"
 case "$(uname -m)" in
     x86_64|amd64) TARGET="x86_64-unknown-linux-musl" ;;
     aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;

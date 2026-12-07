@@ -3,6 +3,16 @@
 All notable changes to RustSentinel. The format follows Keep a Changelog; the project uses
 semantic versioning once the 1.0 line starts.
 
+## 1.1.2 - 2026-12-07
+
+Performance fix for `status` and kernel reconcile on hosts with large unrelated nftables
+sets; no configuration change is required.
+
+- `Firewall::list()` now queries `nft -j list table inet rustsentinel` directly instead of
+  running `nft -j list tables` first (treating `No such file or directory` as a missing
+  table). On nftables 1.0.x hosts with large third-party blocklist sets, this avoids
+  dumping unrelated sets on every status check and reconcile.
+
 ## 1.1.1 - 2026-12-07
 
 Control-plane JSON status, IPv6 prefix unbanning, transactional whitelist pruning on reload,

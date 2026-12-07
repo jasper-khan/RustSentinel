@@ -1,0 +1,57 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust targets and cross-linkers
+        run: |
+          set -euo pipefail
+          rustup component add rustfmt clippy
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq musl-tools gcc-aarch64-linux-gnu qemu-user-static
+
+      - name: Package amd64 and arm64 static musl tarballs
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "$GITHUB_REF_NAME" = "v$version" ] || {
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          }
+          TARGET=x86_64-unknown-linux-musl bash scripts/package.sh
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
+            TARGET=aarch64-unknown-linux-musl \
+            bash scripts/package.sh
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            bin="target/$t/release/rustsentinel"
+            if readelf -d "$bin" 2>&1 | grep -q NEEDED; then
+              echo "$bin is not static" >&2
+              exit 1
+            fi
+          done
+          got_arm="$(qemu-aarch64-static target/aarch64-unknown-linux-musl/release/rustsentinel --version)"
+          [ "$got_arm" = "rustsentinel $version" ] || {
+            echo "arm64 --version mismatch: $got_arm" >&2
+            exit 1
+          }
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: RustSentinel ${{ github.ref_name }}
+          files: |
+            dist/rustsentinel-*.tar.gz
+            dist/SHA256SUMS

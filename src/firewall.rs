@@ -782,25 +782,16 @@ impl Firewall {
 
     /// The table as the kernel holds it right now.
     pub fn list(&self, scopes: &[Scope]) -> Result<Kernel, FwError> {
-        let tables: Value = serde_json::from_slice(&self.run(&["-j", "list", "tables"], None)?)
-            .map_err(|e| {
-                FwError::Permanent(format!("nft -j list tables printed invalid JSON: {e}"))
-            })?;
-        let present = tables["nftables"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["table"]["family"] == FAMILY && item["table"]["name"] == TABLE)
-        });
-        if !present {
-            return Ok(Kernel::Missing);
-        }
+        // Query our table directly instead of `list tables`: nftables 1.0.x caches
+        // every unrelated table's sets on `list tables`, stalling behind large blocklists.
         let now = now_ms();
-        parse_table(
-            &self.run(&["-j", "list", "table", FAMILY, TABLE], None)?,
-            scopes,
-            now,
-        )
-        .map(Kernel::Present)
+        match self.run(&["-j", "list", "table", FAMILY, TABLE], None) {
+            Ok(stdout) => parse_table(&stdout, scopes, now).map(Kernel::Present),
+            Err(FwError::Permanent(msg)) if msg.contains("No such file or directory") => {
+                Ok(Kernel::Missing)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Applies one script; nft takes it whole or not at all.
@@ -1357,5 +1348,55 @@ mod tests {
             ),
             FwError::Transient(_)
         ));
+    }
+
+    #[test]
+    fn list_queries_owned_table_directly_and_classifies_missing_vs_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rustsentinel-fw-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_stub = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+
+        let listed_path = dir.join("listed.json");
+        std::fs::write(&listed_path, LISTED).unwrap();
+        let present_stub = write_stub(
+            "nft-present",
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = \"-j list table inet rustsentinel\" ] || exit 99\ncat \"{}\"\n",
+                listed_path.display()
+            ),
+        );
+        let missing_stub = write_stub(
+            "nft-missing",
+            "#!/bin/sh\n[ \"$*\" = \"-j list table inet rustsentinel\" ] || exit 99\necho 'Error: No such file or directory' >&2\nexit 1\n",
+        );
+        let denied_stub = write_stub(
+            "nft-denied",
+            "#!/bin/sh\n[ \"$*\" = \"-j list table inet rustsentinel\" ] || exit 99\necho 'Error: Could not process rule: Operation not permitted' >&2\nexit 1\n",
+        );
+
+        let scopes = [Scope::All, Scope::ports(vec![8080]).unwrap()];
+        assert!(matches!(
+            Firewall::new(present_stub).list(&scopes).unwrap(),
+            Kernel::Present(_)
+        ));
+        assert!(matches!(
+            Firewall::new(missing_stub).list(&scopes).unwrap(),
+            Kernel::Missing
+        ));
+        assert!(matches!(
+            Firewall::new(denied_stub).list(&scopes),
+            Err(FwError::Permanent(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
