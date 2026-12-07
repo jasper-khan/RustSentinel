@@ -23,18 +23,19 @@ const WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    Status,
+    Status { json: bool },
     Reload,
     Ban { ip: String, duration: String },
     Unban { ip: String, jail: Option<String> },
 }
 
 impl Request {
-    /// The wire format, one line: `status`, `reload`, `ban 10.0.0.1 5m`, `unban 10.0.0.1 --jail sshd`.
+    /// The wire format, one line: `status`, `status --json`, `reload`, `ban 10.0.0.1 5m`, `unban 10.0.0.1 --jail sshd`.
     pub fn parse(line: &str) -> Option<Request> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
-            ["status"] => Some(Request::Status),
+            ["status"] => Some(Request::Status { json: false }),
+            ["status", "--json"] => Some(Request::Status { json: true }),
             ["reload"] => Some(Request::Reload),
             ["ban", ip, duration] => Some(Request::Ban {
                 ip: (*ip).into(),
@@ -54,7 +55,8 @@ impl Request {
 
     pub fn line(&self) -> String {
         match self {
-            Request::Status => "status".into(),
+            Request::Status { json: false } => "status".into(),
+            Request::Status { json: true } => "status --json".into(),
             Request::Reload => "reload".into(),
             Request::Ban { ip, duration } => format!("ban {ip} {duration}"),
             Request::Unban {
@@ -258,7 +260,8 @@ mod tests {
     #[test]
     fn requests_round_trip_through_their_wire_format() {
         for request in [
-            Request::Status,
+            Request::Status { json: false },
+            Request::Status { json: true },
             Request::Reload,
             Request::Ban {
                 ip: "10.0.0.1".into(),

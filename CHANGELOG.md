@@ -3,6 +3,24 @@
 All notable changes to RustSentinel. The format follows Keep a Changelog; the project uses
 semantic versioning once the 1.0 line starts.
 
+## 1.1.1 - 2026-12-07
+
+Control-plane JSON status, IPv6 prefix unbanning, transactional whitelist pruning on reload,
+and arm64 musl packaging support; no configuration change is required.
+
+- Added `status --json` over the control socket for structured daemon, jail, source, and
+  active-ban reporting.
+- `unban` now accepts IPv6 `/prefix` keys (such as `2001:db8::/64`) directly in addition to
+  single IP addresses.
+- Raised `ignore_ips` capacity from 256 to 4096 and added CIDR-vs-key overlap matching so
+  bans covered by `ignore_ips` are pruned on startup and transactionally inside `reload()`
+  (restoring `state.json` and leaving kernel sets untouched if state persistence or `nft`
+  fails).
+- Extended `scripts/install.sh` and `scripts/package.sh` to support both
+  `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` static musl builds.
+- Added `tests/brutal_stress.sh` with pass/fail assertions covering ban-cap eviction,
+  UDP/TCP filtering, `copytruncate` rotation, kernel self-healing, and disk-full recovery.
+
 ## 1.1.0 - 2026-12-06
 
 Lightweight web protection upgrade: UDP/HTTP3 port bans, scanner/CC scoring, generic JSON

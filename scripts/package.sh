@@ -10,7 +10,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-TARGET="${TARGET:-x86_64-unknown-linux-musl}"
+case "$(uname -m)" in
+    x86_64|amd64) HOST_TARGET="x86_64-unknown-linux-musl" ;;
+    aarch64|arm64) HOST_TARGET="aarch64-unknown-linux-musl" ;;
+    *) HOST_TARGET="$(uname -m)-unknown-linux-musl" ;;
+esac
+TARGET="${TARGET:-$HOST_TARGET}"
+CARGO_BUILD="${CARGO_BUILD:-build}"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 NAME="rustsentinel-$VERSION-$TARGET"
 DIST="$ROOT/dist"
@@ -18,9 +24,11 @@ TARBALL="$DIST/$NAME.tar.gz"
 
 echo "== check and build $NAME =="
 cargo fmt --check
-cargo test --quiet --locked --target "$TARGET"
+if [ "$TARGET" = "$HOST_TARGET" ]; then
+    cargo test --quiet --locked --target "$TARGET"
+fi
 cargo clippy --quiet --locked --all-targets -- -D warnings
-cargo build --quiet --locked --release --target "$TARGET"
+cargo "$CARGO_BUILD" --quiet --locked --release --target "$TARGET"
 
 echo "== stage the package =="
 STAGE="$DIST/$NAME"
@@ -37,6 +45,8 @@ tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$DIST" -cf 
 (cd "$DIST" && sha256sum -c SHA256SUMS)
 
 echo "== record =="
-"$STAGE/rustsentinel" --version
+if [ "$TARGET" = "$HOST_TARGET" ]; then
+    "$STAGE/rustsentinel" --version
+fi
 printf 'package=%s\nbytes=%s\nsha256=%s\n' "$NAME.tar.gz" "$(stat -c%s "$TARBALL")" "$(sha256sum "$TARBALL" | cut -d' ' -f1)"
 tar -tzf "$TARBALL"

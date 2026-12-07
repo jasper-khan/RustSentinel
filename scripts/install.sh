@@ -8,8 +8,12 @@
 set -euo pipefail
 
 REPO="jasper-khan/RustSentinel"
-VERSION="1.1.0"
-TARGET="x86_64-unknown-linux-musl"
+VERSION="1.1.1"
+case "$(uname -m)" in
+    x86_64|amd64) TARGET="x86_64-unknown-linux-musl" ;;
+    aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
+    *) echo "install: unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
 NAME="rustsentinel-$VERSION-$TARGET"
 BASE="https://github.com/$REPO/releases/download/v$VERSION"
 BIN="/usr/local/sbin/rustsentinel"
@@ -20,7 +24,6 @@ DOC_DIR="/usr/local/share/doc/rustsentinel"
 die() { echo "install: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root: curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | sudo bash"
-[ "$(uname -m)" = "x86_64" ] || die "this release is x86_64 only (host is $(uname -m))"
 command -v systemctl >/dev/null 2>&1 || die "systemd is required"
 
 if command -v curl >/dev/null 2>&1; then

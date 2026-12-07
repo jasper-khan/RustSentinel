@@ -25,6 +25,8 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
+
 use config::{Config, Mode, Scope, MANUAL_JAIL};
 use control::Request;
 use firewall::{
@@ -58,7 +60,7 @@ commands:
   check                      validate the configuration and print what it means
   test --jail NAME FILE      dry-run a log sample through a jail (no root, no nftables);
                              FILE - reads stdin
-  status                     show active bans and state/kernel differences
+  status [--json]            show active bans and state/kernel differences
   ban IP DURATION|permanent  ban an address by hand (all ports), e.g. 30m, 1h, 7d
   unban IP [--jail NAME]     lift a ban; without --jail every source of it
   reload                     validate and reload the configuration of the running daemon
@@ -69,7 +71,7 @@ enum Cmd {
     Run,
     Check,
     Test { jail: String, file: PathBuf },
-    Status,
+    Status { json: bool },
     Ban { ip: String, duration: String },
     Unban { ip: String, jail: Option<String> },
     Reload,
@@ -92,9 +94,14 @@ impl Opts {
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
     let (mut config, mut state_dir, mut socket, mut nft, mut jail) = (None, None, None, None, None);
+    let mut json = false;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        if arg == "--json" {
+            json = true;
+            continue;
+        }
         if matches!(
             arg.as_str(),
             "-c" | "--config" | "--state-dir" | "--socket" | "--nft" | "--jail"
@@ -119,11 +126,14 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         }
     }
     let usage = |what: &str| format!("{what}\n\n{USAGE}");
+    if json && !matches!(pos.first().map(String::as_str), Some("status")) {
+        return Err(usage("--json only applies to status"));
+    }
     let cmd = match pos.as_slice() {
         [c, rest @ ..] => match (c.as_str(), rest.len()) {
             ("run", 0) => Cmd::Run,
             ("check", 0) => Cmd::Check,
-            ("status", 0) => Cmd::Status,
+            ("status", 0) => Cmd::Status { json },
             ("reload", 0) => Cmd::Reload,
             ("test", 1) => Cmd::Test {
                 jail: jail
@@ -284,7 +294,7 @@ fn main() -> ExitCode {
         Cmd::Run => run(&opts),
         Cmd::Check => check(&opts),
         Cmd::Test { ref jail, ref file } => dry_run(&opts, jail, file),
-        Cmd::Status => send(&opts, Request::Status),
+        Cmd::Status { json } => send(&opts, Request::Status { json }),
         Cmd::Ban {
             ref ip,
             ref duration,
@@ -486,7 +496,7 @@ fn offline(opts: &Opts, request: Request) -> Result<String, String> {
         ));
     }
     let cfg = load_config(&opts.config)?;
-    if matches!(request, Request::Status) {
+    if let Request::Status { json } = request {
         // Read-only, so it takes no lock: it can never delay or derail a daemon that is
         // just starting. A damaged state file must not hide the kernel: report the state
         // as degraded and still show what nftables holds.
@@ -506,7 +516,11 @@ fn offline(opts: &Opts, request: Request) -> Result<String, String> {
             degraded,
             None,
         );
-        return Ok(engine.status_text(false));
+        return Ok(if json {
+            engine.status_json(false)
+        } else {
+            engine.status_text(false)
+        });
     }
     // Never write a byte without the lock. A daemon that is shutting down or an order that
     // is finishing holds it for a moment: give them time.
@@ -578,6 +592,8 @@ fn run(opts: &Opts) -> ExitCode {
         degraded,
         Some(tx.clone()),
     );
+    // Lift any saved ban now covered by ignore_ips before reconciling the kernel.
+    engine.prune_whitelisted_on_startup();
     // Leaving without rules is one thing; running on without being able to manage them is another.
     if engine.degraded.is_none() && engine.reconcile().is_err() {
         audit!(
@@ -1104,12 +1120,16 @@ impl Engine {
     }
 
     fn manual_unban(&mut self, ip_text: &str, jail: Option<&str>) -> Result<String, String> {
-        let ip: IpAddr = ip_text
-            .parse()
-            .map_err(|_| format!("{ip_text:?} is not an IP address"))?;
+        let key = if ip_text.contains('/') {
+            Key::parse(ip_text)
+                .ok_or_else(|| format!("{ip_text:?} is not an IP address or IPv6 ban prefix"))?
+        } else {
+            let ip: IpAddr = ip_text
+                .parse()
+                .map_err(|_| format!("{ip_text:?} is not an IP address"))?;
+            Key::fold(ip, self.cfg.ipv6_prefix).ok_or_else(|| format!("{ip} is never banned"))?
+        };
         self.writable()?;
-        let key =
-            Key::fold(ip, self.cfg.ipv6_prefix).ok_or_else(|| format!("{ip} is never banned"))?;
         let before = self.state.clone();
         let was_persisted = self.persisted;
         let prev_persist_error = self.persist_error.clone();
@@ -1214,6 +1234,8 @@ impl Engine {
             }
         }
         if self.degraded.is_none() {
+            let mut candidate = self.state.clone();
+            let lifted = candidate.drop_where(|key| cfg.is_ignored_key(*key));
             let mut scopes = cfg.enforced_scopes();
             scopes.extend(
                 self.state
@@ -1223,7 +1245,7 @@ impl Engine {
             );
             scopes.sort_by_key(|a| a.set_names());
             scopes.dedup_by(|a, b| a.set_names() == b.set_names());
-            let (allow, desired) = (cfg.allow_elements(), self.state.desired());
+            let (allow, desired) = (cfg.allow_elements(), candidate.desired());
             let view = match self.fw.list(&scopes) {
                 Ok(Kernel::Present(view)) => view,
                 Ok(Kernel::Missing) => TableView::default(),
@@ -1234,6 +1256,22 @@ impl Engine {
                     return Err(format!("the kernel could not be read, the previous configuration stays in effect ({e})"));
                 }
             };
+            if !lifted.is_empty() {
+                if let Err(e) = candidate.save(&self.state_path) {
+                    for handle in started.drain(..) {
+                        handle.stop();
+                    }
+                    audit!(
+                        "error",
+                        "state_write_failed",
+                        "trigger" = "reload_whitelist",
+                        "error" = &e
+                    );
+                    return Err(format!(
+                        "state file not saved ({e}); the previous configuration stays in effect"
+                    ));
+                }
+            }
             if let Err(e) = self.fw.apply(&converge_script(
                 &scopes,
                 &view,
@@ -1244,9 +1282,37 @@ impl Engine {
                 for handle in started.drain(..) {
                     handle.stop();
                 }
+                if !lifted.is_empty() {
+                    if let Err(restore_err) = self.state.save(&self.state_path) {
+                        let msg = restore_err.to_string();
+                        self.persisted = false;
+                        self.persist_error = Some(msg.clone());
+                        audit!(
+                            "error",
+                            "state_write_failed",
+                            "trigger" = "reload_whitelist_rollback",
+                            "error" = &msg
+                        );
+                    }
+                }
                 return Err(format!("nft refused the new configuration, which was not applied; the previous one stays in effect ({e})"));
             }
             self.believed = Some(by_name(&scopes, &desired));
+            if !lifted.is_empty() {
+                for ban in &lifted {
+                    audit!(
+                        "info",
+                        "unban",
+                        "jail" = &ban.jail,
+                        "ip" = &ban.ip,
+                        "by" = "whitelist"
+                    );
+                }
+                self.state = candidate;
+                self.state.dirty_kernel = false;
+                self.persisted = true;
+                self.persist_error = None;
+            }
         }
         let mut kept = Vec::new();
         for handle in self.sources.drain(..) {
@@ -1286,9 +1352,34 @@ impl Engine {
         ))
     }
 
+    fn prune_whitelisted_on_startup(&mut self) {
+        if self.degraded.is_some() {
+            return;
+        }
+        let cfg = &self.cfg;
+        let lifted = self.state.drop_where(|key| cfg.is_ignored_key(*key));
+        if lifted.is_empty() {
+            return;
+        }
+        for ban in &lifted {
+            audit!(
+                "info",
+                "unban",
+                "jail" = &ban.jail,
+                "ip" = &ban.ip,
+                "by" = "whitelist"
+            );
+        }
+        self.changed();
+    }
+
     fn answer(&mut self, request: Request) -> Result<String, String> {
         match request {
-            Request::Status => Ok(self.status_text(true)),
+            Request::Status { json } => Ok(if json {
+                self.status_json(true)
+            } else {
+                self.status_text(true)
+            }),
             Request::Reload => self.reload(),
             Request::Ban { ip, duration } => self.manual_ban(&ip, &duration),
             Request::Unban { ip, jail } => self.manual_unban(&ip, jail.as_deref()),
@@ -1513,6 +1604,115 @@ impl Engine {
             );
         }
         out
+    }
+
+    fn status_json(&self, running: bool) -> String {
+        #[derive(Serialize)]
+        struct StatusBan<'a> {
+            ip: &'a str,
+            jail: &'a str,
+            scope: String,
+            strikes: u32,
+            created_at: Ms,
+            expires_at: Option<Ms>,
+        }
+        #[derive(Serialize)]
+        struct StatusKernel {
+            status: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            differences: Option<usize>,
+        }
+        #[derive(Serialize)]
+        struct StatusPayload<'a> {
+            schema_version: u8,
+            version: &'static str,
+            daemon: &'static str,
+            pid: Option<u32>,
+            state: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            state_error: Option<&'a str>,
+            active_bans: usize,
+            capacity: usize,
+            dirty_kernel: bool,
+            jails: BTreeMap<String, usize>,
+            bans: Vec<StatusBan<'a>>,
+            kernel: StatusKernel,
+        }
+
+        let (now, scopes) = (now_ms(), self.scopes());
+        let damaged = self.degraded.is_some();
+        let (state_label, state_error) = match (&self.degraded, &self.persist_error) {
+            (Some(reason), _) => ("degraded", Some(reason.as_str())),
+            (None, Some(reason)) if !self.persisted => ("write_failed", Some(reason.as_str())),
+            _ => ("ok", None),
+        };
+        let mut jails: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bans: Vec<StatusBan<'_>> = Vec::new();
+        if !damaged {
+            jails.insert(MANUAL_JAIL.to_string(), 0);
+            for jail in &self.cfg.jails {
+                if jail.enabled {
+                    jails.insert(jail.name.to_string(), 0);
+                }
+            }
+            let mut active: Vec<&Ban> = self.state.bans().collect();
+            active.sort_by(|a, b| (&a.ip, &a.jail).cmp(&(&b.ip, &b.jail)));
+            for ban in active {
+                *jails.entry(ban.jail.clone()).or_insert(0) += 1;
+                bans.push(StatusBan {
+                    ip: &ban.ip,
+                    jail: &ban.jail,
+                    scope: Scope::from_id(&ban.set)
+                        .map(|scope| scope.label())
+                        .unwrap_or_default(),
+                    strikes: ban.strikes,
+                    created_at: ban.created_at,
+                    expires_at: ban.expires_at,
+                });
+            }
+        }
+        let kernel = match self.fw.list(&scopes) {
+            Err(_) => StatusKernel {
+                status: "unknown",
+                differences: None,
+            },
+            Ok(Kernel::Missing) => StatusKernel {
+                status: "missing",
+                differences: None,
+            },
+            Ok(Kernel::Present(_)) if damaged => StatusKernel {
+                status: "skipped",
+                differences: None,
+            },
+            Ok(Kernel::Present(view)) => {
+                let (allow, desired) = (self.cfg.allow_elements(), self.state.desired());
+                let script = converge_script(&scopes, &view, &desired, (&allow.0, &allow.1), now);
+                let diffs = differences(&kernel_elements(&view, &scopes), &scopes, &desired, now);
+                StatusKernel {
+                    status: if !script.is_empty() {
+                        "needs_repair"
+                    } else {
+                        "ok"
+                    },
+                    differences: Some(diffs.len()),
+                }
+            }
+        };
+        let payload = StatusPayload {
+            schema_version: 1,
+            version: env!("CARGO_PKG_VERSION"),
+            daemon: if running { "running" } else { "stopped" },
+            pid: running.then(std::process::id),
+            state: state_label,
+            state_error,
+            active_bans: if damaged { 0 } else { self.state.len() },
+            capacity: self.cfg.max_bans,
+            dirty_kernel: self.state.dirty_kernel,
+            jails,
+            bans,
+            kernel,
+        };
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
     }
 }
 
@@ -1813,5 +2013,202 @@ mod tests {
         assert!(ban.created_at >= before && ban.created_at <= now_ms());
         assert!(ban.expires_at.unwrap() > ban.created_at);
         assert_eq!(ban.expires_at.unwrap() - ban.created_at, 20_000);
+    }
+
+    #[test]
+    fn status_json_reports_jails_and_active_bans() {
+        assert_eq!(
+            p(&["status", "--json"]).unwrap().cmd,
+            Cmd::Status { json: true }
+        );
+        assert!(p(&["reload", "--json"]).is_err());
+
+        let mut engine = engine(SSHD);
+        for at in [1_000, 2_000, 3_000] {
+            hit(&mut engine, "203.0.113.5", at);
+        }
+        let raw = engine.status_json(true);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["daemon"], "running");
+        assert_eq!(parsed["state"], "ok");
+        assert_eq!(parsed["active_bans"], 1);
+        assert_eq!(parsed["jails"]["sshd"], 1);
+        assert_eq!(parsed["jails"]["manual"], 0);
+        assert_eq!(parsed["bans"][0]["ip"], "203.0.113.5");
+        assert_eq!(parsed["bans"][0]["jail"], "sshd");
+    }
+
+    #[test]
+    fn reload_lifts_existing_bans_covered_by_new_ignore_ips() {
+        let dir = scratch("reload-whitelist");
+        let nft = recording_nft(&dir);
+        let log = dir.join("auth.log");
+        std::fs::write(&log, "").unwrap();
+        let initial = SSHD.replace("/var/log/auth.log", &log.display().to_string());
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, &initial).unwrap();
+        let (tx, _rx) = sync_channel(1);
+        let mut engine = Engine::new(
+            Config::parse(&initial).unwrap(),
+            config_path.clone(),
+            dir.join("state.json"),
+            Firewall::new(nft.clone()),
+            State::default(),
+            None,
+            Some(tx),
+        );
+        for at in [1_000, 2_000, 3_000] {
+            hit(&mut engine, "203.0.113.5", at);
+            hit(&mut engine, "2001:db8::9", at);
+            hit(&mut engine, "198.51.100.7", at);
+        }
+        engine.commit("flush").unwrap();
+        assert_eq!(engine.state.len(), 3);
+
+        let updated = initial.replace(
+            "ignore_ips = [\"192.0.2.0/24\"]",
+            "ignore_ips = [\"192.0.2.0/24\", \"203.0.113.0/24\", \"2001:db8::9\"]",
+        );
+        std::fs::write(&config_path, updated).unwrap();
+        engine.reload().unwrap();
+        engine.stop_sources();
+        assert_eq!(engine.state.len(), 1);
+        assert_eq!(engine.state.bans().next().unwrap().ip, "198.51.100.7");
+
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(&nft).unwrap();
+        std::fs::remove_file(dir.join("state.json")).unwrap();
+        std::fs::remove_file(&config_path).unwrap();
+        std::fs::remove_file(dir.join("calls.log")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn manual_unban_accepts_ipv6_prefix_key_and_single_ip() {
+        let dir = scratch("unban-v6-prefix");
+        let nft = recording_nft(&dir);
+        let log = dir.join("auth.log");
+        std::fs::write(&log, "").unwrap();
+        let cfg_text = SSHD.replace("/var/log/auth.log", &log.display().to_string());
+        let mut engine = Engine::new(
+            Config::parse(&cfg_text).unwrap(),
+            dir.join("config.toml"),
+            dir.join("state.json"),
+            Firewall::new(nft.clone()),
+            State::default(),
+            None,
+            None,
+        );
+        // Seed a /56 key (different from default /64) and a regular /64 key.
+        let key56 = Key::parse("2001:db8:1200::/56").unwrap();
+        engine
+            .state
+            .ban(key56, "sshd", "all", Some(60_000), 1_000, 100)
+            .unwrap();
+        for at in [1_000, 2_000, 3_000] {
+            hit(&mut engine, "2001:db8:abcd::42", at);
+            hit(&mut engine, "203.0.113.9", at);
+        }
+        engine.commit("flush").unwrap();
+        assert_eq!(engine.state.len(), 3);
+
+        // Unban exact /56 prefix key directly (even though cfg.ipv6_prefix is 64).
+        let msg = engine.manual_unban("2001:db8:1200::/56", None).unwrap();
+        assert!(msg.contains("2001:db8:1200::/56"), "{msg}");
+        assert!(engine.state.get(&key56, "sshd").is_none());
+
+        // Unban /64 prefix key as returned by status --json .bans[].ip.
+        let msg = engine.manual_unban("2001:db8:abcd::/64", None).unwrap();
+        assert!(msg.contains("2001:db8:abcd::/64"), "{msg}");
+
+        // Single IPv4 and unbannable loopback/invalid prefix remain handled accurately.
+        engine.manual_unban("203.0.113.9", None).unwrap();
+        assert_eq!(engine.state.len(), 0);
+        assert!(engine
+            .manual_unban("127.0.0.1", None)
+            .unwrap_err()
+            .contains("never banned"));
+        assert!(engine.manual_unban("2001:db8::1/64", None).is_err());
+
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(&nft).unwrap();
+        std::fs::remove_file(dir.join("state.json")).unwrap();
+        std::fs::remove_file(dir.join("calls.log")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn reload_fails_and_preserves_state_when_whitelist_prune_save_or_nft_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1) State save failure during whitelist pruning returns Err and leaves config & state intact.
+        let dir = scratch("reload-prune-save-fail");
+        let nft = recording_nft(&dir);
+        let log = dir.join("auth.log");
+        std::fs::write(&log, "").unwrap();
+        let initial = SSHD.replace("/var/log/auth.log", &log.display().to_string());
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, &initial).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let state_path = state_dir.join("state.json");
+        let (tx, _rx) = sync_channel(1);
+        let mut engine = Engine::new(
+            Config::parse(&initial).unwrap(),
+            config_path.clone(),
+            state_path.clone(),
+            Firewall::new(nft.clone()),
+            State::default(),
+            None,
+            Some(tx),
+        );
+        for at in [1_000, 2_000, 3_000] {
+            hit(&mut engine, "203.0.113.5", at);
+        }
+        engine.commit("flush").unwrap();
+
+        let updated = initial.replace(
+            "ignore_ips = [\"192.0.2.0/24\"]",
+            "ignore_ips = [\"192.0.2.0/24\", \"203.0.113.5\"]",
+        );
+        std::fs::write(&config_path, &updated).unwrap();
+        // Force candidate.save() to fail (works identically under root and non-root).
+        engine.state_path = dir.join("missing-dir/state.json");
+        let err = engine.reload().unwrap_err();
+        engine.state_path = state_path.clone();
+        assert!(err.contains("state file not saved"), "{err}");
+        assert_eq!(engine.state.len(), 1);
+        assert!(!engine.cfg.is_ignored("203.0.113.5".parse().unwrap()));
+        assert!(std::fs::read_to_string(&state_path)
+            .unwrap()
+            .contains("203.0.113.5"));
+
+        // 2) nft apply failure during whitelist pruning restores state.json and keeps old config/state.
+        let fail_nft = dir.join("fail-nft");
+        std::fs::write(
+            &fail_nft,
+            "#!/bin/sh\nif [ \"$1\" = \"-f\" ]; then echo 'injected nft failure' >&2; exit 1; fi\necho '{\"nftables\":[]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        engine.fw = Firewall::new(fail_nft.clone());
+        let err = engine.reload().unwrap_err();
+        assert!(err.contains("nft refused"), "{err}");
+        assert_eq!(engine.state.len(), 1);
+        assert!(!engine.cfg.is_ignored("203.0.113.5".parse().unwrap()));
+        assert!(std::fs::read_to_string(&state_path)
+            .unwrap()
+            .contains("203.0.113.5"));
+
+        engine.stop_sources();
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(&nft).unwrap();
+        std::fs::remove_file(&fail_nft).unwrap();
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::remove_dir(&state_dir).unwrap();
+        std::fs::remove_file(&config_path).unwrap();
+        std::fs::remove_file(dir.join("calls.log")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

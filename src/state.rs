@@ -327,6 +327,19 @@ impl State {
             .collect()
     }
 
+    /// Drops active bans (and their recidivism entries) whose key matches `pred`.
+    pub fn drop_where(&mut self, mut pred: impl FnMut(&Key) -> bool) -> Vec<Ban> {
+        let ids: Vec<BanId> = self.bans.keys().filter(|(k, _)| pred(k)).cloned().collect();
+        let mut lifted = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(ban) = self.bans.remove(&id) {
+                self.recidivism.remove(&id);
+                lifted.push(ban);
+            }
+        }
+        lifted
+    }
+
     /// Drops the bans that ran out. Returns them.
     pub fn expire(&mut self, now: Ms) -> Vec<Ban> {
         let ids: Vec<BanId> = self
@@ -762,5 +775,24 @@ mod tests {
         let _lock = lock_writer(Path::new(&dir), Duration::ZERO).unwrap();
         println!("locked");
         std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn drop_where_removes_matching_bans_and_recidivism() {
+        let mut state = State::default();
+        let k1 = Key::parse("203.0.113.5").unwrap();
+        let k2 = Key::parse("198.51.100.7").unwrap();
+        state
+            .ban(k1, "sshd", "all", Some(100_000), 1_000, 100)
+            .unwrap();
+        state
+            .ban(k2, "sshd", "all", Some(100_000), 1_000, 100)
+            .unwrap();
+        let lifted = state.drop_where(|k| *k == k1);
+        assert_eq!(lifted.len(), 1);
+        assert_eq!(lifted[0].ip, "203.0.113.5");
+        assert!(state.get(&k1, "sshd").is_none());
+        assert_eq!(state.recidivist_strikes(&k1, "sshd"), 0);
+        assert!(state.get(&k2, "sshd").is_some());
     }
 }

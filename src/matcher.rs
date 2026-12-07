@@ -137,6 +137,20 @@ impl Cidr {
             _ => false,
         }
     }
+
+    /// Whether this whitelist entry covers `key` (or overlaps its folded IPv6 prefix).
+    pub fn overlaps_key(self, key: Key) -> bool {
+        match key {
+            Key::V4(addr) => self.contains(IpAddr::V4(addr)),
+            Key::V6 { net, len } => match self.addr {
+                IpAddr::V6(cidr_addr) => {
+                    let min_len = self.len.min(len);
+                    mask(cidr_addr, min_len) == mask(net, min_len)
+                }
+                IpAddr::V4(_) => false,
+            },
+        }
+    }
 }
 
 /// Strips the query, percent-decodes up to 3 rounds, lower-cases ASCII, turns `\` into `/`
@@ -1475,5 +1489,22 @@ mod tests {
             Some(T0 + 500)
         );
         assert_eq!(access.sample_time(b"garbage"), None);
+    }
+
+    #[test]
+    fn cidr_overlaps_key_handles_ipv4_and_ipv6_prefixes() {
+        let v4_net = Cidr::parse("203.0.113.0/24").unwrap();
+        assert!(v4_net.overlaps_key(Key::parse("203.0.113.9").unwrap()));
+        assert!(!v4_net.overlaps_key(Key::parse("198.51.100.9").unwrap()));
+        assert!(!v4_net.overlaps_key(Key::parse("2001:db8::/64").unwrap()));
+
+        let v6_host = Cidr::parse("2001:db8::42").unwrap();
+        let v6_super = Cidr::parse("2001:db8::/32").unwrap();
+        let v6_other = Cidr::parse("2001:db9::1").unwrap();
+        let key64 = Key::parse("2001:db8::/64").unwrap();
+        assert!(v6_host.overlaps_key(key64));
+        assert!(v6_super.overlaps_key(key64));
+        assert!(!v6_other.overlaps_key(key64));
+        assert!(!v6_host.overlaps_key(Key::parse("203.0.113.9").unwrap()));
     }
 }

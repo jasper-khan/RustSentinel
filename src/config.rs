@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::matcher::{normalize_path, Cidr, Matcher, LOOPBACK};
+use crate::matcher::{normalize_path, Cidr, Key, Matcher, LOOPBACK};
 use crate::state::{format_duration, parse_duration, Ms, SECOND, WEEK};
 use crate::tracker::backoff;
 
@@ -627,8 +627,8 @@ impl Config {
                 )),
             }
         }
-        if ignore_ips.len() > 256 {
-            errors.push("`ignore_ips`: more than 256 entries".into());
+        if ignore_ips.len() > 4096 {
+            errors.push("`ignore_ips`: more than 4096 entries".into());
         }
         ignore_ips.sort_unstable_by_key(|cidr| (cidr.addr, cidr.len));
         ignore_ips.dedup();
@@ -672,6 +672,10 @@ impl Config {
 
     pub fn is_ignored(&self, ip: IpAddr) -> bool {
         self.ignore_ips.iter().any(|net| net.contains(ip))
+    }
+
+    pub fn is_ignored_key(&self, key: Key) -> bool {
+        self.ignore_ips.iter().any(|net| net.overlaps_key(key))
     }
 
     /// Scopes whose jail enforces bans, plus the one hand-issued bans always need.
