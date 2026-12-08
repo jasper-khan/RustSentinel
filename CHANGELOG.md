@@ -3,6 +3,17 @@
 All notable changes to RustSentinel. The format follows Keep a Changelog; the project uses
 semantic versioning once the 1.0 line starts.
 
+## 1.1.3 - 2026-12-08
+
+Systemd boot ordering fix; no configuration change is required.
+
+- Removed `Wants=network-pre.target` and `Before=network-pre.target` from
+  `deploy/rustsentinel.service` and ordered it `After=local-fs.target network-pre.target`.
+  Because `rustsentinel.service` uses default dependencies (`After=sysinit.target basic.target`),
+  declaring `Before=network-pre.target` created a systemd ordering cycle on `cloud-init` hosts
+  that caused systemd to drop `rustsentinel.service`, `sockets.target`, or `cloud-init.service`
+  at boot.
+
 ## 1.1.2 - 2026-12-07
 
 Performance fix for `status` and kernel reconcile on hosts with large unrelated nftables

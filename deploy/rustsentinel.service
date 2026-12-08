@@ -1,9 +1,7 @@
 [Unit]
 Description=rustsentinel brute-force ban daemon (nftables)
 Documentation=file:/usr/local/share/doc/rustsentinel/README.md
-After=local-fs.target
-Wants=network-pre.target
-Before=network-pre.target
+After=local-fs.target network-pre.target
 Conflicts=shutdown.target
 
 [Service]
